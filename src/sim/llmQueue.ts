@@ -92,6 +92,14 @@ export const TONE_DIRECTIVE: Record<DialogueTone, string> = {
     '发生明显争执或互相顶撞，语气可以尖锐，直接指出对方让自己不满的具体行为，不要强行和好，结尾可以拂袖而去',
 };
 
+/** Bounds for one encounter dialogue. The model is asked for 6 lines (3 each) by default. */
+export const DIALOGUE_TURNS_MIN = 4;
+export const DIALOGUE_TURNS_MAX = 8;
+export const DIALOGUE_TURNS_DEFAULT = 6;
+export const DIALOGUE_TURN_SOFT_MIN_CHARS = 25;
+export const DIALOGUE_TURN_SOFT_MAX_CHARS = 55;
+export const DIALOGUE_TURN_HARD_MAX_CHARS = 60;
+
 export interface DialogueResult {
   source: 'llm' | 'fallback';
   turns: Array<{ speakerId: string; speakerName: string; text: string }>;
@@ -130,7 +138,7 @@ export class SerialLLMQueue {
     model: process.env.LLM_MODEL || 'qwen/qwen3-4b',
     embeddingModel:
       process.env.LLM_EMBEDDING_MODEL || 'text-embedding-nomic-embed-text-v1.5',
-    maxTokens: 560,
+    maxTokens: 900,
     temperature: 0.75,
     disableThinking: true,
   };
@@ -507,12 +515,12 @@ ${messageLines}
               .join('\n')
           : '- 无';
       const gossipHardRule = gossip
-        ? `【最高优先级·传闻一致】本次偶遇刚传开消息「${gossip.message.title}」（消息ID: ${gossip.message.id}）：${gossip.fromName} 把它告诉了 ${gossip.toName}。该消息的提及要求高于对话基调：四句台词中必须至少有一句由${gossip.fromName}亲口提到这条消息（可以用自己的话，不必念标题或消息ID），且${gossip.toName}必须明确回应；即使是 clash/tense，也要一边争执一边把消息说出来，绝不能整段忽略。`
+        ? `【最高优先级·传闻一致】本次偶遇刚传开消息「${gossip.message.title}」（消息ID: ${gossip.message.id}）：${gossip.fromName} 把它告诉了 ${gossip.toName}。该消息的提及要求高于对话基调：对话台词中必须至少有一句由${gossip.fromName}亲口提到这条消息（可以用自己的话，不必念标题或消息ID），且${gossip.toName}必须明确回应；即使是 clash/tense，也要一边争执一边把消息说出来，绝不能整段忽略。`
         : '';
       const gossipSection = gossip
         ? `\n【本次偶遇刚刚传开的消息】${gossip.fromName} 把「${gossip.message.title}」告诉了 ${
             gossip.toName
-          }：${gossip.message.content}（消息ID: ${gossip.message.id}）\n要求：${gossip.fromName} 必须在四句台词中亲口提到这条消息（用自己的话讲，不必念标题、不要念消息ID），${gossip.toName} 必须回应；该要求优先于基调，clash/tense 也要边争执边把消息说出来。`
+          }：${gossip.message.content}（消息ID: ${gossip.message.id}）\n要求：${gossip.fromName} 必须在对话台词中亲口提到这条消息（用自己的话讲，不必念标题、不要念消息ID），${gossip.toName} 必须回应；该要求优先于基调，clash/tense 也要边争执边把消息说出来。`
         : '';
       const knownSection =
         messagesA.length > 0 || messagesB.length > 0
@@ -527,30 +535,35 @@ ${messageLines}
             }`
           : '';
       const mustMention = gossip
-        ? `\n【必须提及·最后提醒】四句台词里至少一句必须由${gossip.fromName}亲口提到「${gossip.message.title}」这件事（可用自己的话，不必念标题），并且${gossip.toName}要回应；即使当前基调是 ${tone} 也必须做到。听者应给出一个具体打算，并追加一行「行动: ${gossip.message.id}|居民名|行动内容」。`
+        ? `\n【必须提及·最后提醒】对话台词里至少一句必须由${gossip.fromName}亲口提到「${gossip.message.title}」这件事（可用自己的话，不必念标题），并且${gossip.toName}要回应；即使当前基调是 ${tone} 也必须做到。听者应给出一个具体打算，并追加一行「行动: ${gossip.message.id}|居民名|行动内容」。`
         : '';
 
-      const systemPrompt = `你是微缩虚拟小镇的叙事与社交演化引擎。请根据两位居民的人设、说话口癖、当前好感度关系以及向量检索出的相关记忆，生成一段自然生动、贴合关系的4句偶遇对话（每人各说2句，每句不超过28字，不要带括号动作描写），并评估此次对话带来的好感度变化与彼此印象更新。
+      const systemPrompt = `你是微缩虚拟小镇的叙事与社交演化引擎。请根据两位居民的人设、说话口癖、当前好感度关系以及向量检索出的相关记忆，生成一段自然生动、贴合关系的偶遇对话，并评估此次对话带来的好感度变化与彼此印象更新。
 ${gossipHardRule ? `${gossipHardRule}\n` : ''}【本次对话基调】${TONE_DIRECTIVE[tone]}
 基调成因：${toneReasons.join('；') || '双方状态平稳'}
 硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致；不要编造传闻；角色性别以【居民】信息为准，台词和称谓要符合各自性别。${gossip ? '若上方有【最高优先级·传闻一致】，必须履行：由传播者亲口在台词中提到该消息、听者回应；这一条优先于对话基调。' : ''}
-【固定8行】先严格按以下8行输出（不要编号、不要 markdown），前4行依次是${agentA.name}、${agentB.name}、${agentA.name}、${agentB.name}：
-${agentA.name}: 第一句话
-${agentB.name}: 第二句话
-${agentA.name}: 第三句话
-${agentB.name}: 第四句话
-摘要: 一句话概括两人聊了什么（26字以内）
+【台词长度与节奏】默认写 6 句（${agentA.name}、${agentB.name} 各 3 句）；话题丰富时可写到 8 句（各 4 句）；轻松寒暄或激烈冲突可只写 4 句（各 2 句）。台词必须严格交替，${agentA.name} 先说。每句以 ${DIALOGUE_TURN_SOFT_MIN_CHARS}–${DIALOGUE_TURN_SOFT_MAX_CHARS} 字为主、最多 ${DIALOGUE_TURN_HARD_MAX_CHARS} 字：要像真人自然说出口，允许 1–2 个短句，不要为了省字写成电报或半截话，也不要写成一段独白；不要带括号动作描写。
+【台词区】先输出 4–8 行台词（默认 6 行，不要编号、不要 markdown），严格按 ${agentA.name}、${agentB.name}、${agentA.name}、${agentB.name}…交替：
+${agentA.name}: 第一句台词
+${agentB.name}: 第二句台词
+${agentA.name}: 第三句台词
+${agentB.name}: 第四句台词
+${agentA.name}: 第五句台词
+${agentB.name}: 第六句台词
+（只写 4 句时到第四句结束；写 8 句时继续按同样格式追加第 7、8 句）
+【台词区之后】再逐行输出以下信息：
+摘要: 一句话概括两人聊了什么（40字以内）
 好感变化: ${TONE_RANGE[tone].min}到${TONE_RANGE[tone].max}之间的整数（按本次对话实际气氛打分，负数表示关系变差）
-${agentA.name}印象: ${agentA.name}对${agentB.name}的最新看法（18字以内）
-${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以内）
-【可选补充行】只有确实发生时才追加在8行之后，没有就不输出；不要输出其他解释：
+${agentA.name}印象: ${agentA.name}对${agentB.name}的最新看法（28字以内）
+${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（28字以内）
+【可选补充行】只有确实发生时才追加在以上内容之后，没有就不输出；不要输出其他解释：
 约定: 发起人|对方|今天/明天|HH:MM|地点ID|活动
-  - 只有前4句台词本身已经说定才可输出1行：台词里要出现“约/一起/帮/见面/明天/等你/说好/答应/来…”等约定语义，或明确谈到要做的事；活动必须与台词里说的事一致。台词没提就绝不输出约定，禁止凭空追加。
+  - 只有前面的对话台词本身已经说定才可输出1行：台词里要出现“约/一起/帮/见面/明天/等你/说好/答应/来…”等约定语义，或明确谈到要做的事；活动必须与台词里说的事一致。台词没提就绝不输出约定，禁止凭空追加。
   - 发起人和对方必须是${agentA.name}或${agentB.name}；地点ID只能从 [${promisePlaceIds.join(
     '、'
-  )}] 中选；时间限06:00-22:30，若约“今天”时间至少比现在（${timeStr}）晚30分钟，拿不准就约“明天”；活动不超过20字。今天=第${day}天，明天=第${day + 1}天。
+  )}] 中选；时间限06:00-22:30，若约“今天”时间至少比现在（${timeStr}）晚30分钟，拿不准就约“明天”；活动不超过28字。今天=第${day}天，明天=第${day + 1}天。
 行动: 消息ID|居民名|行动内容
-  - 当对话里有人对下方给出的已知消息表现出具体打算/行动（如“打算去市集摆摊”“回头去看看”“要告诉邻居”“留意后续”等）时，应输出1条行动行（最多2行），不要省略；消息ID只能使用对话上下文里给出的ID；居民名是${agentA.name}或${agentB.name}；行动内容不超过24字。正文里不要念出消息ID。${
+  - 当对话里有人对下方给出的已知消息表现出具体打算/行动（如“打算去市集摆摊”“回头去看看”“要告诉邻居”“留意后续”等）时，应输出1条行动行（最多2行），不要省略；消息ID只能使用对话上下文里给出的ID；居民名是${agentA.name}或${agentB.name}；行动内容不超过30字。正文里不要念出消息ID。${
     gossip
       ? `\n  - 本次偶遇刚传开的消息被提及时，听者应给出一个具体打算，并尽量输出对应的行动行（消息ID用 ${gossip.message.id}）。`
       : ''
@@ -576,7 +589,7 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const retryNote =
           attempt > 0 && gossip
-            ? `\n\n【重试·必须修正】上一版四句台词完全没有提到「${gossip.message.title}」（消息ID: ${gossip.message.id}），不合格。请重写四句台词：${gossip.fromName} 必须亲口用自然的话提到这条消息（不必念标题，可用“听说/刚听讲/市集/银杏广场”等说法），${gossip.toName} 必须回应；即使基调是 clash 也要边争执边把消息说出来。8行格式、摘要、好感变化、印象与基调保持不变。${this.config.disableThinking ? '/no_think' : ''}`
+            ? `\n\n【重试·必须修正】上一版台词完全没有提到「${gossip.message.title}」（消息ID: ${gossip.message.id}），不合格。请重写 6–8 句台词：${gossip.fromName} 必须亲口用自然的话提到这条消息（不必念标题，可用“听说/刚听讲/市集/银杏广场”等说法），${gossip.toName} 必须回应；即使基调是 clash 也要边争执边把消息说出来。保持 6–8 句严格交替、每句自然口吻，摘要、好感变化、印象与基调保持不变。${this.config.disableThinking ? '/no_think' : ''}`
             : '';
         const res = await fetch(`${this.config.baseUrl}/chat/completions`, {
           method: 'POST',
@@ -589,7 +602,9 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
             ],
             temperature:
               attempt === 0 ? this.config.temperature : Math.min(this.config.temperature, 0.55),
-            max_tokens: this.config.maxTokens,
+            // A persisted old config can still carry the previous 560-token
+            // budget; the relaxed 6–8 line dialogue needs at least 900.
+            max_tokens: Math.max(this.config.maxTokens, 900),
             stream: false,
           }),
           signal: AbortSignal.timeout(28000),
@@ -707,9 +722,9 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
           affinityDelta = Math.max(range.min, Math.min(range.max, parseInt(m[0], 10)));
         }
       } else if (key.includes(agentA.name) && key.includes('印象')) {
-        impAB = val.slice(0, 26);
+        impAB = val.slice(0, 32);
       } else if (key.includes(agentB.name) && key.includes('印象')) {
-        impBA = val.slice(0, 26);
+        impBA = val.slice(0, 32);
       } else if (key === agentA.name || (key.includes(agentA.name) && !key.includes('印象'))) {
         turns.push({ speakerId: agentA.id, speakerName: agentA.name, text: val });
       } else if (key === agentB.name || (key.includes(agentB.name) && !key.includes('印象'))) {
@@ -717,14 +732,20 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
       }
     }
 
-    if (turns.length < 2) {
+    if (turns.length < DIALOGUE_TURNS_MIN) {
       return this.generateFallbackDialogue(input);
     }
 
-    const clippedTurns = turns.slice(0, 4);
+    const clippedTurns = turns.slice(0, DIALOGUE_TURNS_MAX);
+    if (
+      !clippedTurns.some((t) => t.speakerId === agentA.id) ||
+      !clippedTurns.some((t) => t.speakerId === agentB.id)
+    ) {
+      return this.generateFallbackDialogue(input);
+    }
     const cleanSummary =
       summary || `在${placeName}聊了“${clippedTurns[0].text.slice(0, 16)}”等话题。`;
-    // Only keep an appointment the four dialogue turns actually support. A clash
+    // Only keep an appointment the dialogue turns actually support. A clash
     // conversation about soup/articles must never spawn a random 「摆摊」约定.
     const promise =
       promiseCandidate && isPromiseGroundedInDialogue(clippedTurns, promiseCandidate)
