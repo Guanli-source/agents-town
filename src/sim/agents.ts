@@ -1,0 +1,354 @@
+import { AgentState, Place, RelationshipEdge } from './types.js';
+
+export function createInitialAgents(places: Place[]): AgentState[] {
+  const spotOf = (placeId: string, idx: number) => {
+    const place = places.find((p) => p.id === placeId)!;
+    return place.spots[idx % place.spots.length];
+  };
+
+  const configs: Array<
+    Omit<
+      AgentState,
+      | 'x'
+      | 'y'
+      | 'targetX'
+      | 'targetY'
+      | 'path'
+      | 'currentPlaceId'
+      | 'targetPlaceId'
+      | 'status'
+      | 'currentActivity'
+      | 'activityEmoji'
+      | 'bubbleText'
+      | 'bubbleExpiresAtTick'
+      | 'conversationId'
+      | 'socialCooldownUntilTick'
+      | 'lastReflectionDay'
+      | 'overrideGoal'
+      | 'mood'
+    >
+  > = [
+    {
+      id: 'linxia',
+      name: '林夏',
+      role: '独立咖啡师',
+      avatarColor: '#f59e0b',
+      emoji: '☕',
+      bio: '晨光咖啡馆主理人，热衷研究手冲豆单，喜欢收集小镇居民的小故事。',
+      traits: ['热情健谈', '细节控', '早起派'],
+      speechStyle: '温暖俏皮，爱用咖啡风味与香气打比方',
+      flaw: '对咖啡风味有洁癖，被质疑手艺或点速溶会不悦；疲惫时话变少、笑容变淡',
+      workPlaceIds: ['cafe'],
+      interruptSensitivity: 0.5,
+      homeId: 'home_oak',
+      schedule: [
+        { startHour: 0, endHour: 7, placeId: 'home_oak', activity: '在橡木屋熟睡休息', emoji: '💤' },
+        { startHour: 7, endHour: 12, placeId: 'cafe', activity: '在吧台冲煮手冲咖啡、招呼早客', emoji: '☕' },
+        { startHour: 12, endHour: 14, placeId: 'bakery', activity: '去面包铺挑选下午茶搭配甜点', emoji: '🥐' },
+        { startHour: 14, endHour: 18, placeId: 'cafe', activity: '研发桂花燕麦拿铁新配方', emoji: '✨' },
+        { startHour: 18, endHour: 20, placeId: 'park', activity: '在银杏广场散步吹晚风', emoji: '🌿' },
+        { startHour: 20, endHour: 22, placeId: 'bistro', activity: '在小酒馆喝热汤放松', emoji: '🍲' },
+        { startHour: 22, endHour: 24, placeId: 'home_oak', activity: '写今日咖啡馆手账准备入睡', emoji: '📔' },
+      ],
+      memories: [
+        {
+          id: 'm-init-1',
+          day: 1,
+          timeStr: '07:00',
+          type: 'schedule',
+          importance: 6,
+          content: '新的一天开始了，今天进了一批埃塞俄比亚日晒豆，想邀请大家尝尝。',
+        },
+      ],
+    },
+    {
+      id: 'chenmo',
+      name: '陈默',
+      role: '开源独立开发者',
+      avatarColor: '#3b82f6',
+      emoji: '💻',
+      bio: '正在用 8GB 显卡折腾本地小模型与像素独立游戏，离不开冰美式。',
+      traits: ['极客冷幽默', '夜猫子', '好奇心强'],
+      speechStyle: '干脆利落，喜欢拿代码、显卡或游戏机制开冷玩笑',
+      flaw: '社恐式独行，专注写代码时最讨厌被打断；压力大时说话带刺、爱怼人',
+      workPlaceIds: ['studio'],
+      interruptSensitivity: 1.0,
+      homeId: 'home_pine',
+      schedule: [
+        { startHour: 0, endHour: 8, placeId: 'home_pine', activity: '在松果屋补觉', emoji: '💤' },
+        { startHour: 8, endHour: 10, placeId: 'cafe', activity: '买冰美式提神并翻看技术博客', emoji: '☕' },
+        { startHour: 10, endHour: 13, placeId: 'studio', activity: '在创客工坊编写本地 AI 引擎代码', emoji: '⌨️' },
+        { startHour: 13, endHour: 14, placeId: 'park', activity: '在广场长椅晒太阳放空大脑', emoji: '☀️' },
+        { startHour: 14, endHour: 19, placeId: 'studio', activity: '调试像素游戏寻路算法与显存优化', emoji: '🛠️' },
+        { startHour: 19, endHour: 21, placeId: 'bistro', activity: '在小酒馆吃晚餐顺便聊创意', emoji: '🍲' },
+        { startHour: 21, endHour: 24, placeId: 'home_pine', activity: '在家里跑夜间模型量化测试', emoji: '🖥️' },
+      ],
+      memories: [
+        {
+          id: 'm-init-2',
+          day: 1,
+          timeStr: '07:30',
+          type: 'schedule',
+          importance: 7,
+          content: '昨晚把 4B 量化模型跑通了，今天想去工坊找苏晴和大家聊聊独立游戏新点子。',
+        },
+      ],
+    },
+    {
+      id: 'suqing',
+      name: '苏晴',
+      role: '自由插画师',
+      avatarColor: '#ec4899',
+      emoji: '🎨',
+      bio: '林夏的合租闺蜜，擅长水彩和复古绘本，总带着速写本在小镇各处采风。',
+      traits: ['浪漫敏锐', '温柔随和', '视觉系'],
+      speechStyle: '轻柔有画面感，常提到光影、色彩和速写灵感',
+      flaw: '敏感拖稿，被催进度或被否定画作会委屈低落；心情差时沉默回避',
+      workPlaceIds: ['cafe', 'studio'],
+      interruptSensitivity: 0.7,
+      homeId: 'home_oak',
+      schedule: [
+        { startHour: 0, endHour: 8, placeId: 'home_oak', activity: '在房间安睡', emoji: '💤' },
+        { startHour: 8, endHour: 10, placeId: 'bakery', activity: '买刚出炉的可颂并画橱窗速写', emoji: '🥐' },
+        { startHour: 10, endHour: 13, placeId: 'park', activity: '在银杏广场写生记录路人神态', emoji: '🎨' },
+        { startHour: 13, endHour: 16, placeId: 'cafe', activity: '靠窗用数位板给儿童绘本上色', emoji: '🖌️' },
+        { startHour: 16, endHour: 19, placeId: 'studio', activity: '在创客工坊设计独立游戏角色立绘', emoji: '✨' },
+        { startHour: 19, endHour: 21, placeId: 'home_oak', activity: '整理画稿与水彩画具', emoji: '🖼️' },
+        { startHour: 21, endHour: 24, placeId: 'home_oak', activity: '听黑胶唱片休息', emoji: '🎵' },
+      ],
+      memories: [
+        {
+          id: 'm-init-3',
+          day: 1,
+          timeStr: '07:45',
+          type: 'schedule',
+          importance: 6,
+          content: '今天光线很好，适合去广场写生，下午再去工坊给陈默的像素游戏画角色草图。',
+        },
+      ],
+    },
+    {
+      id: 'zhoubo',
+      name: '周伯',
+      role: '图书馆馆长',
+      avatarColor: '#8b5cf6',
+      emoji: '📚',
+      bio: '博学温和的老馆长，熟悉小镇几十年的地方志，也喜欢和年轻人聊新鲜科技。',
+      traits: ['博学睿智', '慢节奏', '乐于倾听'],
+      speechStyle: '温润儒雅、不疾不徐，偶尔引用书卷典故或小镇往事',
+      flaw: '固执爱说教，听不惯年轻人不读书、乱用词，容易絮叨惹人烦',
+      workPlaceIds: ['library'],
+      interruptSensitivity: 0.4,
+      homeId: 'home_moss',
+      schedule: [
+        { startHour: 0, endHour: 6, placeId: 'home_moss', activity: '早睡早起休息中', emoji: '💤' },
+        { startHour: 6, endHour: 8, placeId: 'park', activity: '在银杏广场晨练散步', emoji: '🍃' },
+        { startHour: 8, endHour: 9, placeId: 'bakery', activity: '买全麦面包当早餐', emoji: '🥖' },
+        { startHour: 9, endHour: 13, placeId: 'library', activity: '整理古籍书架与地方志档案', emoji: '📚' },
+        { startHour: 13, endHour: 15, placeId: 'cafe', activity: '喝热美式读午后报纸', emoji: '📰' },
+        { startHour: 15, endHour: 18, placeId: 'library', activity: '为读者推荐书籍、撰写读书笔记', emoji: '🖋️' },
+        { startHour: 18, endHour: 21, placeId: 'home_moss', activity: '在小院泡茶看晚霞', emoji: '🍵' },
+        { startHour: 21, endHour: 24, placeId: 'home_moss', activity: '熄灯休息', emoji: '💤' },
+      ],
+      memories: [
+        {
+          id: 'm-init-4',
+          day: 1,
+          timeStr: '06:30',
+          type: 'schedule',
+          importance: 6,
+          content: '图书馆新到了一批科幻与城市社会学藏书，等会儿可以推荐给许诺和陈默。',
+        },
+      ],
+    },
+    {
+      id: 'ajie',
+      name: '阿杰',
+      role: '烘焙师与小酒馆合伙人',
+      avatarColor: '#f97316',
+      emoji: '🥐',
+      bio: '活力满满的美食家，白天打理麦香面包铺，傍晚去晚风小酒馆帮厨研发新菜。',
+      traits: ['爽朗大方', '美食达人', '社交达人'],
+      speechStyle: '热情豪爽、烟火气十足，三句话离不开刚出炉的美食',
+      flaw: '爱吹牛抢话、好胜，被质疑手艺会较真；忙起来没耐心，容易冲人嚷嚷',
+      workPlaceIds: ['bakery', 'bistro'],
+      interruptSensitivity: 0.6,
+      homeId: 'home_breeze',
+      schedule: [
+        { startHour: 0, endHour: 6, placeId: 'home_breeze', activity: '在晚风阁楼休息', emoji: '💤' },
+        { startHour: 6, endHour: 13, placeId: 'bakery', activity: '揉面烘烤酸种面包与肉桂卷', emoji: '🔥' },
+        { startHour: 13, endHour: 15, placeId: 'park', activity: '给广场上的邻居分享试吃小饼干', emoji: '🍪' },
+        { startHour: 15, endHour: 17, placeId: 'cafe', activity: '和林夏交流咖啡与甜品配餐灵感', emoji: '☕' },
+        { startHour: 17, endHour: 22, placeId: 'bistro', activity: '在小酒馆准备今日主厨浓汤与简餐', emoji: '🍲' },
+        { startHour: 22, endHour: 24, placeId: 'home_breeze', activity: '研究下周新食谱后入睡', emoji: '📖' },
+      ],
+      memories: [
+        {
+          id: 'm-init-5',
+          day: 1,
+          timeStr: '06:15',
+          type: 'schedule',
+          importance: 6,
+          content: '今天烤了焦糖海盐肉桂卷，香气飘满整条西街，想找林夏试试配哪款手冲豆！',
+        },
+      ],
+    },
+    {
+      id: 'xunuo',
+      name: '纪实专栏作家',
+      role: '纪实专栏作家',
+      avatarColor: '#10b981',
+      emoji: '🖋️',
+      bio: '正在撰写《微缩数字小镇观察记》，喜欢四处走访，把居民闲聊写成温暖随笔。',
+      traits: ['观察敏锐', '善解人意', '金句频出'],
+      speechStyle: '温和细腻、善于提问倾听，偶尔冒出富有哲理的观察金句',
+      flaw: '爱把别人的话写进专栏，追问隐私细节让人不自在；被拒绝会自尊受挫、话里带刺',
+      workPlaceIds: ['studio', 'library'],
+      interruptSensitivity: 0.5,
+      homeId: 'home_breeze',
+      schedule: [
+        { startHour: 0, endHour: 8, placeId: 'home_breeze', activity: '在阁楼休息', emoji: '💤' },
+        { startHour: 8, endHour: 11, placeId: 'cafe', activity: '边喝拿铁边观察晨间小镇百态', emoji: '☕' },
+        { startHour: 11, endHour: 14, placeId: 'library', activity: '在图书馆查阅城市社会学资料', emoji: '📖' },
+        { startHour: 14, endHour: 17, placeId: 'studio', activity: '在创客工坊撰写专栏初稿', emoji: '💻' },
+        { startHour: 17, endHour: 19, placeId: 'park', activity: '在广场与散步居民闲聊采集素材', emoji: '🌿' },
+        { startHour: 19, endHour: 22, placeId: 'bistro', activity: '在小酒馆听大家聊一天趣事', emoji: '🍷' },
+        { startHour: 22, endHour: 24, placeId: 'home_breeze', activity: '润色今日观察日记', emoji: '📝' },
+      ],
+      memories: [
+        {
+          id: 'm-init-6',
+          day: 1,
+          timeStr: '07:50',
+          type: 'schedule',
+          importance: 6,
+          content: '专栏下一期的主题是“小镇里的创造者们”，今天多找大家聊聊近况。',
+        },
+      ],
+    },
+  ];
+
+  // Fix xunuo name (caught inline cleanly!)
+  configs[5].name = '许诺';
+
+  return configs.map((cfg, index) => {
+    const homeSpot = spotOf(cfg.homeId, index);
+    return {
+      ...cfg,
+      x: homeSpot.x,
+      y: homeSpot.y,
+      targetX: homeSpot.x,
+      targetY: homeSpot.y,
+      path: [],
+      currentPlaceId: cfg.homeId,
+      targetPlaceId: cfg.homeId,
+      status: 'idle',
+      currentActivity: '准备开启新的一天',
+      activityEmoji: '🌅',
+      bubbleText: null,
+      bubbleExpiresAtTick: 0,
+      conversationId: null,
+      socialCooldownUntilTick: 0,
+      lastReflectionDay: 0,
+      mood: { energy: 85, stress: 20 },
+      overrideGoal: null,
+    };
+  });
+}
+
+interface PresetBond {
+  a: string;
+  b: string;
+  affinity: number;
+  label: string;
+  impAB: string;
+  impBA: string;
+}
+
+export function createInitialRelationships(agents: AgentState[]): RelationshipEdge[] {
+  const presets: PresetBond[] = [
+    {
+      a: 'linxia',
+      b: 'suqing',
+      affinity: 88,
+      label: '三年合租闺蜜',
+      impAB: '温柔又有灵气的室友，每次看她画速写都很治愈',
+      impBA: '最懂我口味的闺蜜，她冲的日晒手冲无可替代',
+    },
+    {
+      a: 'ajie',
+      b: 'xunuo',
+      affinity: 82,
+      label: '阁楼室友兼酒友',
+      impAB: '深夜总能聊到一块儿的好室友，写文章特别走心',
+      impBA: '有他在阁楼永远不缺宵夜香气，爽朗又靠谱',
+    },
+    {
+      a: 'linxia',
+      b: 'chenmo',
+      affinity: 68,
+      label: '咖啡馆老熟客',
+      impAB: '每天准时来点冰美式的极客常客，专注起来很酷',
+      impBA: '她的冰美式是我写代码和跑模型的灵魂燃料',
+    },
+    {
+      a: 'linxia',
+      b: 'ajie',
+      affinity: 75,
+      label: '咖啡甜点搭档',
+      impAB: '他的酸种面包和肉桂卷跟我的手冲豆简直绝配',
+      impBA: '对风味超挑剔的合作伙伴，总能给我烘焙新启发',
+    },
+    {
+      a: 'chenmo',
+      b: 'suqing',
+      affinity: 66,
+      label: '游戏共创搭档',
+      impAB: '审美在线的插画师，正期待她给像素游戏画的角色草图',
+      impBA: '虽然爱讲代码冷笑话，但做独立游戏的想法很纯粹',
+    },
+    {
+      a: 'zhoubo',
+      b: 'xunuo',
+      affinity: 74,
+      label: '忘年书友',
+      impAB: '难得沉得下心翻地方志的年轻作家，观察很深刻',
+      impBA: '小镇的活字典，每次听周伯讲往事都能写满两页笔记',
+    },
+    {
+      a: 'zhoubo',
+      b: 'ajie',
+      affinity: 64,
+      label: '晨间老主顾',
+      impAB: '勤快踏实的小伙子，每天清晨的全麦面包烤得地道',
+      impBA: '每天最早来光顾的儒雅老爷子，总提醒我注意休息',
+    },
+  ];
+
+  const byKey = new Map<string, { affinity: number; label: string; impression: string }>();
+  for (const p of presets) {
+    byKey.set(`${p.a}->${p.b}`, { affinity: p.affinity, label: p.label, impression: p.impAB });
+    byKey.set(`${p.b}->${p.a}`, { affinity: p.affinity, label: p.label, impression: p.impBA });
+  }
+
+  const edges: RelationshipEdge[] = [];
+  for (const from of agents) {
+    for (const to of agents) {
+      if (from.id === to.id) continue;
+      const preset = byKey.get(`${from.id}->${to.id}`);
+      edges.push({
+        fromId: from.id,
+        toId: to.id,
+        fromName: from.name,
+        toName: to.name,
+        affinity: preset?.affinity ?? 52,
+        relationLabel: preset?.label ?? '小镇街坊',
+        impression: preset?.impression ?? `经常见面的${to.role}，印象友善`,
+        interactionCount: 0,
+        lastDelta: 0,
+        updatedTimeStr: '08:00',
+      });
+    }
+  }
+  return edges;
+}

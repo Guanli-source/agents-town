@@ -1,0 +1,23 @@
+{
+  "name": "agents-town",
+  "version": "0.1.0",
+  "description": "Lightweight local-LLM AI virtual society prototype tailored for 8GB VRAM GPUs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:client": "tsc -p tsconfig.client.json",
+    "llm:start": "powershell -NoProfile -Command \"$lms=\\\"$env:LOCALAPPDATA\\Programs\\LM Studio\\resources\\app\\.webpack\\lms.exe\\\"; & $lms server start --port 1234; & $lms load qwen/qwen3-4b --gpu max --context-length 4096 --yes; & $lms load text-embedding-nomic-embed-text-v1.5 --gpu max --yes\"",
+    "dev": "npm run build:client && tsx src/server/index.ts",
+    "start": "npm run build:client && tsx src/server/index.ts",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

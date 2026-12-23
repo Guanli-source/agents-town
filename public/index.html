@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agents Town · 轻量级本地 AI 虚拟社会</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">🏘️</span>
+      <div>
+        <h1>Agents Town</h1>
+        <span class="brand-sub">RTX 5060 8GB · 向量记忆 + 每日反思 + 关系演化</span>
+      </div>
+    </div>
+
+    <div class="clock-bar">
+      <div class="clock-badge">
+        <span id="periodIcon">🌅</span>
+        <span id="dayText">第 1 天</span>
+        <strong id="timeText">08:00</strong>
+      </div>
+      <div class="speed-controls">
+        <button id="btnPause" class="speed-btn" title="暂停/继续">⏸ 暂停</button>
+        <button data-speed="1" class="speed-btn active">1x</button>
+        <button data-speed="3" class="speed-btn">3x</button>
+        <button data-speed="8" class="speed-btn">8x</button>
+      </div>
+    </div>
+
+    <div class="llm-bar">
+      <div class="db-pill" title="SQLite 实时持久化存储 (data/town.sqlite)">
+        <span>💾 SQLite</span>
+        <span id="dbStatsText" class="db-stats">记忆 0 · 对话 0</span>
+        <button id="btnResetWorld" class="reset-btn" title="清空 SQLite 存档并重新从第 1 天 08:00 开始">🔄 重置</button>
+      </div>
+      <button id="btnOpenLLM" class="llm-pill" title="点击配置本地 Ollama / LM Studio">
+        <span id="llmDot" class="status-dot fallback"></span>
+        <span id="llmLabel">检测本地模型中...</span>
+        <span id="llmMeta" class="llm-meta">队列 0</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="map-stage">
+      <div class="canvas-wrap">
+        <canvas id="townCanvas" width="952" height="612"></canvas>
+      </div>
+      <div class="map-legend">
+        <span>🖱️ 点击地图小人或右侧头像可查看向量记忆、社交关系图谱与触发深度反思</span>
+        <span class="legend-items">
+          <i><b style="background:#f59e0b"></b>行走/专注</i>
+          <i><b style="background:#22c55e"></b>偶遇对话</i>
+          <i><b style="background:#c084fc"></b>深度反思</i>
+          <i><b style="background:#64748b"></b>睡眠休息</i>
+        </span>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <div id="agentStrip" class="agent-strip"></div>
+
+      <div class="tabs">
+        <button id="tabAgent" class="tab-btn active">🧠 档案 & 记忆</button>
+        <button id="tabRelations" class="tab-btn">🕸️ 社交关系网</button>
+        <button id="tabRadio" class="tab-btn">📻 对话电台 <span id="convCountBadge" class="badge">0</span></button>
+      </div>
+
+      <div id="panelAgent" class="tab-panel">
+        <div id="agentDetail"></div>
+      </div>
+
+      <div id="panelRelations" class="tab-panel hidden">
+        <div id="relationsView"></div>
+      </div>
+
+      <div id="panelRadio" class="tab-panel hidden">
+        <div id="radioFeed" class="radio-feed"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- 本地 LLM 配置抽屉弹窗 -->
+  <div id="llmModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>⚡ 本地大模型与向量检索配置 (8GB 显存优化)</h2>
+        <button id="btnCloseLLM" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-tip">
+          采用 <strong>单并发串行队列 + Nomic 768维本地向量记忆检索</strong>：推荐搭配
+          <code>qwen/qwen3-4b</code> + <code>text-embedding-nomic-embed-text-v1.5</code>。
+        </p>
+
+        <div class="preset-row">
+          <span>快捷预设：</span>
+          <button type="button" id="presetLMStudio" class="chip-btn">LM Studio (127.0.0.1:1234)</button>
+          <button type="button" id="presetOllama" class="chip-btn">Ollama (127.0.0.1:11434)</button>
+        </div>
+
+        <label class="field">
+          <span>OpenAI 兼容接口地址 (Base URL)</span>
+          <input id="inputBaseUrl" type="text" placeholder="http://127.0.0.1:1234/v1" />
+        </label>
+
+        <label class="field">
+          <span>对话模型名称 (Chat Model ID)</span>
+          <div class="model-input-row">
+            <input id="inputModel" type="text" placeholder="qwen/qwen3-4b" />
+            <select id="selectDetectedModels" title="已探测到的本地模型">
+              <option value="">-- 自动探测列表 --</option>
+            </select>
+          </div>
+        </label>
+
+        <label class="checkbox-field">
+          <input id="inputNoThink" type="checkbox" checked />
+          <span>关闭推理模型长思考链 (<code>/no_think</code>，大幅降低 Qwen3/R1 延迟与显存波动)</span>
+        </label>
+
+        <div id="llmDiagBox" class="diag-box"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnProbeOnly" class="secondary-btn">🔍 自动扫描端口</button>
+        <button id="btnSaveLLM" class="primary-btn">保存并重连</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/dist/client/app.js"></script>
+</body>
+</html>
