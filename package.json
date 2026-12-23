@@ -9,7 +9,7 @@
     "llm:start": "powershell -NoProfile -Command \"$lms=\\\"$env:LOCALAPPDATA\\Programs\\LM Studio\\resources\\app\\.webpack\\lms.exe\\\"; & $lms server start --port 1234; & $lms load qwen/qwen3-4b --gpu max --context-length 4096 --yes; & $lms load text-embedding-nomic-embed-text-v1.5 --gpu max --yes\"",
     "dev": "npm run build:client && tsx src/server/index.ts",
     "start": "npm run build:client && tsx src/server/index.ts",
-    "test": "node --import tsx --test tests/planning.test.ts tests/gossip.test.ts tests/storage.test.ts tests/integration.test.ts tests/fixes.test.ts tests/repair.test.ts",
+    "test": "node --import tsx --test tests/planning.test.ts tests/gossip.test.ts tests/storage.test.ts tests/integration.test.ts tests/fixes.test.ts tests/repair.test.ts tests/gender.test.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit"
   },
   "dependencies": {

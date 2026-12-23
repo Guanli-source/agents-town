@@ -183,6 +183,19 @@ function statusLabel(status: AgentState['status']): string {
   }
 }
 
+function genderLabel(gender: AgentState['gender'] | undefined): string {
+  switch (gender) {
+    case 'female':
+      return '♀ 女';
+    case 'male':
+      return '♂ 男';
+    case 'non-binary':
+      return '⚧ 非二元';
+    default:
+      return '性别未设定';
+  }
+}
+
 function renderAgentStrip(state: WorldSnapshot): void {
   const strip = document.getElementById('agentStrip')!;
   strip.innerHTML = state.agents
@@ -433,6 +446,7 @@ function renderSelectedAgentPanel(state: WorldSnapshot): void {
     id: agent.id,
     name: agent.name,
     role: agent.role,
+    gender: agent.gender ?? 'unspecified',
     emoji: agent.emoji,
     avatarColor: agent.avatarColor,
     status: agent.status,
@@ -549,7 +563,7 @@ function renderSelectedAgentPanel(state: WorldSnapshot): void {
         <div class="profile-avatar" style="background:${escapeHtml(agent.avatarColor || '#475569')}">${escapeHtml(agent.emoji)}</div>
         <div class="profile-title">
           <h3>${escapeHtml(agent.name)} · <small style="font-weight:400;color:#94a3b8">${statusLabel(agent.status)}</small></h3>
-          <span>${escapeHtml(agent.role)}</span>
+          <span>${escapeHtml(agent.role)}</span> <span class="gender-pill gender-${escapeHtml(agent.gender || 'unspecified')}">${escapeHtml(genderLabel(agent.gender))}</span>
         </div>
       </div>
       <div class="traits-row">

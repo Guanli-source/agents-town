@@ -1,4 +1,5 @@
 import { dialogueMentionsGossip, MESSAGE_KIND_LABEL } from './gossip.js';
+import { genderLabelZh } from './agents.js';
 import {
   formatMinuteOfDay,
   isPromiseGroundedInDialogue,
@@ -395,7 +396,7 @@ JSON 结构：{"summary":"一句话今日主题（30字以内）","items":[{"sta
 4) 今天的约定必须逐条出现在 items 里，source 必须为 "promise"，带上对应的 promiseId，时间与地点必须和约定一致。
 5) 只能使用下面给出的 promiseId / messageId，禁止编造；不要输出 JSON 以外的内容。`;
 
-      const userPrompt = `【居民】${agent.name}（${agent.role}）| 性格：${agent.traits.join('、')} | 口癖：${agent.speechStyle}
+      const userPrompt = `【居民】${agent.name}（${agent.role}，性别：${genderLabelZh(agent.gender)}）| 性格：${agent.traits.join('、')} | 口癖：${agent.speechStyle}
 【今天】第${day}天，现在 ${timeStr}
 【个人目标】${goal?.title ?? '把今天过好'} —— ${goal?.detail ?? '照顾好自己，也和邻居们多交流。'}
 【可用地点】${placeLines}
@@ -532,7 +533,7 @@ ${messageLines}
       const systemPrompt = `你是微缩虚拟小镇的叙事与社交演化引擎。请根据两位居民的人设、说话口癖、当前好感度关系以及向量检索出的相关记忆，生成一段自然生动、贴合关系的4句偶遇对话（每人各说2句，每句不超过28字，不要带括号动作描写），并评估此次对话带来的好感度变化与彼此印象更新。
 ${gossipHardRule ? `${gossipHardRule}\n` : ''}【本次对话基调】${TONE_DIRECTIVE[tone]}
 基调成因：${toneReasons.join('；') || '双方状态平稳'}
-硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致；不要编造传闻。${gossip ? '若上方有【最高优先级·传闻一致】，必须履行：由传播者亲口在台词中提到该消息、听者回应；这一条优先于对话基调。' : ''}
+硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致；不要编造传闻；角色性别以【居民】信息为准，台词和称谓要符合各自性别。${gossip ? '若上方有【最高优先级·传闻一致】，必须履行：由传播者亲口在台词中提到该消息、听者回应；这一条优先于对话基调。' : ''}
 【固定8行】先严格按以下8行输出（不要编号、不要 markdown），前4行依次是${agentA.name}、${agentB.name}、${agentA.name}、${agentB.name}：
 ${agentA.name}: 第一句话
 ${agentB.name}: 第二句话
@@ -561,10 +562,10 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
 - ${agentA.name}此前对${agentB.name}印象：${relAToB.impression}
 - ${agentB.name}此前对${agentA.name}印象：${relBToA.impression}
 
-【${agentA.name}】${agentA.role}（${agentA.bio}）| 性格：${agentA.traits.join('、')} | 口癖：${agentA.speechStyle}
+【${agentA.name}】${agentA.role}（性别：${genderLabelZh(agentA.gender)}；${agentA.bio}）| 性格：${agentA.traits.join('、')} | 口癖：${agentA.speechStyle}
 当前动作：${agentA.currentActivity} | 状态：精力${Math.round(agentA.mood.energy)} 压力${Math.round(agentA.mood.stress)} 饱腹${Math.round(agentA.mood.satiety)} 心情${Math.round(agentA.mood.happiness)} | 缺点：${agentA.flaw} | 检索到的相关记忆：${memA}
 
-【${agentB.name}】${agentB.role}（${agentB.bio}）| 性格：${agentB.traits.join('、')} | 口癖：${agentB.speechStyle}
+【${agentB.name}】${agentB.role}（性别：${genderLabelZh(agentB.gender)}；${agentB.bio}）| 性格：${agentB.traits.join('、')} | 口癖：${agentB.speechStyle}
 当前动作：${agentB.currentActivity} | 状态：精力${Math.round(agentB.mood.energy)} 压力${Math.round(agentB.mood.stress)} 饱腹${Math.round(agentB.mood.satiety)} 心情${Math.round(agentB.mood.happiness)} | 缺点：${agentB.flaw} | 检索到的相关记忆：${memB}${knownSection}${gossipSection}${mustMention}${thinkSuffix}`;
 
       // Non-gossip dialogues get one attempt. Gossip dialogues may retry once when
@@ -773,7 +774,7 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
 洞察1: ...
 洞察2: ...`;
 
-      const userPrompt = `我是${agent.name}（${agent.role}，${agent.bio}，性格：${agent.traits.join('、')}）。
+      const userPrompt = `我是${agent.name}（${agent.role}，性别：${genderLabelZh(agent.gender)}，${agent.bio}，性格：${agent.traits.join('、')}）。
 今天是第${day}天夜晚，我近期的经历：
 ${memLines || '- 平静充实的一天'}
 

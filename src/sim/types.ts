@@ -166,12 +166,15 @@ export interface MoodState {
   happiness: number; // 0 ~ 100 心情
 }
 
+export type AgentGender = 'female' | 'male' | 'non-binary' | 'unspecified';
+
 export type DialogueTone = 'warm' | 'neutral' | 'tense' | 'clash';
 
 export interface AgentState {
   id: string;
   name: string;
   role: string;
+  gender: AgentGender;
   avatarColor: string;
   emoji: string;
   bio: string;

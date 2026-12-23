@@ -1,4 +1,70 @@
-import { AgentGoal, AgentState, MoodState, Place, RelationshipEdge } from './types.js';
+import {
+  AgentGender,
+  AgentGoal,
+  AgentState,
+  MoodState,
+  Place,
+  RelationshipEdge,
+} from './types.js';
+
+/** Display labels shared by prompts, tests and (mirrored in) the client. */
+export const AGENT_GENDER_LABEL: Record<AgentGender, string> = {
+  female: '女',
+  male: '男',
+  'non-binary': '非二元',
+  unspecified: '未设定',
+};
+
+/**
+ * Normalize a saved / edited gender into the canonical four values. Old saves
+ * have no gender at all, so callers pass the resident template as fallback; any
+ * unknown value is kept as "unspecified" rather than guessed again.
+ */
+export function normalizeGender(raw: unknown, fallback: AgentGender = 'unspecified'): AgentGender {
+  const aliases: Record<string, AgentGender> = {
+    female: 'female',
+    f: 'female',
+    woman: 'female',
+    girl: 'female',
+    女: 'female',
+    女性: 'female',
+    女生: 'female',
+    male: 'male',
+    m: 'male',
+    man: 'male',
+    boy: 'male',
+    男: 'male',
+    男性: 'male',
+    男生: 'male',
+    'non-binary': 'non-binary',
+    nonbinary: 'non-binary',
+    non_binary: 'non-binary',
+    enby: 'non-binary',
+    非二元: 'non-binary',
+    unspecified: 'unspecified',
+    unknown: 'unspecified',
+    none: 'unspecified',
+    unset: 'unspecified',
+    未设定: 'unspecified',
+    未知: 'unspecified',
+    保密: 'unspecified',
+  };
+  if (typeof raw === 'string') {
+    const normalized = aliases[raw.trim().toLowerCase()];
+    if (normalized) return normalized;
+  }
+  return fallback === 'female' ||
+    fallback === 'male' ||
+    fallback === 'non-binary' ||
+    fallback === 'unspecified'
+    ? fallback
+    : 'unspecified';
+}
+
+/** Short Chinese label for prompt text. Tolerates old in-memory fixtures. */
+export function genderLabelZh(gender: AgentGender | undefined | null): string {
+  return AGENT_GENDER_LABEL[gender ?? 'unspecified'] ?? AGENT_GENDER_LABEL.unspecified;
+}
 
 /** Default five-dimensional mood for residents without a saved mood. */
 export const DEFAULT_MOOD: MoodState = {
@@ -100,6 +166,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
     {
       id: 'linxia',
       name: '林夏',
+      gender: 'female',
       role: '独立咖啡师',
       avatarColor: '#f59e0b',
       emoji: '☕',
@@ -138,6 +205,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
     {
       id: 'chenmo',
       name: '陈默',
+      gender: 'male',
       role: '开源独立开发者',
       avatarColor: '#3b82f6',
       emoji: '💻',
@@ -176,6 +244,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
     {
       id: 'suqing',
       name: '苏晴',
+      gender: 'female',
       role: '自由插画师',
       avatarColor: '#ec4899',
       emoji: '🎨',
@@ -214,6 +283,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
     {
       id: 'zhoubo',
       name: '周伯',
+      gender: 'male',
       role: '图书馆馆长',
       avatarColor: '#8b5cf6',
       emoji: '📚',
@@ -253,6 +323,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
     {
       id: 'ajie',
       name: '阿杰',
+      gender: 'male',
       role: '烘焙师与小酒馆合伙人',
       avatarColor: '#f97316',
       emoji: '🥐',
@@ -290,6 +361,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
     {
       id: 'xunuo',
       name: '纪实专栏作家',
+      gender: 'female',
       role: '纪实专栏作家',
       avatarColor: '#10b981',
       emoji: '🖋️',

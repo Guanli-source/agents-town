@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { normalizeGoal, normalizeMood } from './agents.js';
+import { normalizeGender, normalizeGoal, normalizeMood } from './agents.js';
 import { normalizeDailyPlan } from './planning.js';
 import {
+  AgentGender,
   AgentGoal,
   AgentState,
   ConversationRecord,
@@ -38,6 +39,7 @@ export interface LoadedWorldState {
 interface StoredProfile {
   avatarColor: string;
   emoji: string;
+  gender?: AgentGender;
   bio: string;
   traits: string[];
   speechStyle?: string;
@@ -251,6 +253,7 @@ export class TownStorage {
         id: agentId,
         name: String(row.name),
         role: String(row.role),
+        gender: normalizeGender(profile.gender, tpl?.gender ?? 'unspecified'),
         avatarColor: profile.avatarColor,
         emoji: profile.emoji,
         bio: profile.bio,
@@ -551,6 +554,7 @@ export class TownStorage {
         const profile: StoredProfile = {
           avatarColor: a.avatarColor,
           emoji: a.emoji,
+          gender: normalizeGender(a.gender),
           bio: a.bio,
           traits: a.traits,
           speechStyle: a.speechStyle,
