@@ -1,11 +1,40 @@
+import { dialogueMentionsGossip, MESSAGE_KIND_LABEL } from './gossip.js';
 import {
+  formatMinuteOfDay,
+  isPromiseGroundedInDialogue,
+  parsePlanResponse,
+  parsePromiseDirective,
+  PromiseDraft,
+  PromiseParseContext,
+  truncateText,
+} from './planning.js';
+import {
+  AgentGoal,
   AgentState,
+  DailyPlanItem,
   DialogueTone,
   LLMConfig,
   LLMStatus,
   MemoryEntry,
+  Place,
+  PromiseRecord,
   RelationshipEdge,
+  TownMessage,
 } from './types.js';
+
+export interface DialogueActionDraft {
+  messageId: string;
+  agentName: string;
+  description: string;
+}
+
+export interface DialogueGossipHint {
+  message: TownMessage;
+  fromId: string;
+  fromName: string;
+  toId: string;
+  toName: string;
+}
 
 export interface DialogueInput {
   agentA: AgentState;
@@ -19,6 +48,31 @@ export interface DialogueInput {
   placeName: string;
   timeStr: string;
   day: number;
+  /** Active town messages each participant knows about (for natural mentions). */
+  messagesA?: TownMessage[];
+  messagesB?: TownMessage[];
+  /** Set when a message just spread from one participant to the other in this encounter. */
+  gossip?: DialogueGossipHint | null;
+  /** Context used to validate an optional `约定:` line from the LLM. */
+  promiseContext?: PromiseParseContext;
+}
+
+export interface PlanInput {
+  agent: AgentState;
+  day: number;
+  timeStr: string;
+  places: Array<Pick<Place, 'id' | 'name' | 'icon' | 'category'>>;
+  todayPromises: PromiseRecord[];
+  knownMessages: TownMessage[];
+  recentMemories: MemoryEntry[];
+  routine: DailyPlanItem[];
+}
+
+export interface PlanResult {
+  source: 'llm' | 'fallback';
+  summary: string;
+  /** Validated proposals only; empty means the world should build the rule fallback. */
+  items: DailyPlanItem[];
 }
 
 export const TONE_RANGE: Record<DialogueTone, { min: number; max: number }> = {
@@ -45,6 +99,10 @@ export interface DialogueResult {
   affinityDelta: number;
   impressionAToB: string;
   impressionBToA: string;
+  /** Optional appointment agreed in this conversation, already validated. */
+  promise: PromiseDraft | null;
+  /** Optional `行动:` records for known town messages. */
+  actions: DialogueActionDraft[];
 }
 
 export interface ReflectionInput {
@@ -235,6 +293,25 @@ export class SerialLLMQueue {
     });
   }
 
+  /**
+   * Queue exactly one daily-plan LLM call per resident. Never rejects: when the
+   * local model is disconnected or the response is unusable, it resolves with
+   * `source: 'fallback'` / empty items so the world can build the rule plan.
+   */
+  public enqueuePlan(input: PlanInput): Promise<PlanResult> {
+    return new Promise<PlanResult>((resolve) => {
+      this.queue.push(async () => {
+        try {
+          const result = await this.runPlanTask(input);
+          resolve(result);
+        } catch {
+          resolve({ source: 'fallback', summary: '', items: [] });
+        }
+      });
+      void this.drain();
+    });
+  }
+
   private async drain(): Promise<void> {
     if (this.busy) return;
     this.busy = true;
@@ -247,6 +324,137 @@ export class SerialLLMQueue {
       }
     }
     this.busy = false;
+  }
+
+  /**
+   * One daily-plan call. Sends goal, recent memories/reflections, today's
+   * promises, known town messages, base routine and the place list. Only
+   * validated proposals are returned; on any failure we resolve with a
+   * fallback marker so the world can apply the deterministic rule plan.
+   */
+  private async runPlanTask(input: PlanInput): Promise<PlanResult> {
+    if (!this.connected) {
+      return { source: 'fallback', summary: '', items: [] };
+    }
+    const startedAt = Date.now();
+    try {
+      const { agent, day, timeStr, places, todayPromises, knownMessages, recentMemories, routine } = input;
+      const goal = agent.goal;
+      const placeNameOf = (placeId: string) => places.find((p) => p.id === placeId)?.name ?? placeId;
+      const placeLines = places
+        .map((p) => `${p.id}=${p.name}${p.icon ? ` ${p.icon}` : ''}`)
+        .join('；');
+      const routineLines =
+        routine
+          .map(
+            (it) =>
+              `${formatMinuteOfDay(it.startMinute)}-${formatMinuteOfDay(it.endMinute)} 在${placeNameOf(
+                it.placeId
+              )}${it.activity}`
+          )
+          .join('\n') || '- 按日常起居';
+      const memoryLines =
+        recentMemories
+          .slice(0, 10)
+          .map((m) => {
+            const tag =
+              m.type === 'reflection'
+                ? '反思'
+                : m.type === 'conversation'
+                  ? '对话'
+                  : m.type === 'intervention'
+                    ? '见闻'
+                    : '日程';
+            return `- [${tag}] ${truncateText(m.content, 64)}`;
+          })
+          .join('\n') || '- 暂无';
+      const promiseLines =
+        todayPromises
+          .map((p) => {
+            const other = p.makerId === agent.id ? p.partnerName : p.makerName;
+            return `- [${p.id}] ${formatMinuteOfDay(p.startMinute)}-${formatMinuteOfDay(
+              p.endMinute
+            )} 在${p.placeName}（placeId=${p.placeId}）${p.activity}（与${other}）`;
+          })
+          .join('\n') || '- 今天没有约定';
+      const messageLines =
+        knownMessages
+          .map(
+            (m) =>
+              `- [${m.id}] ${MESSAGE_KIND_LABEL[m.kind]}「${m.title}」：${truncateText(m.content, 70)}`
+          )
+          .join('\n') || '- 暂时没有听说什么消息';
+
+      const systemPrompt = `你是微缩小镇居民的每日日程规划器。根据居民的人设、个人目标、最近记忆、今天的约定、已知消息和基础作息，为 TA 安排今天 06:00-23:00 的关键行程。
+只输出一个 JSON 对象，不要 markdown 代码块，不要任何解释。
+JSON 结构：{"summary":"一句话今日主题（30字以内）","items":[{"start":"HH:MM","end":"HH:MM","placeId":"cafe","activity":"不超过22字","emoji":"☕","source":"goal","reason":"为什么这样安排，不超过32字"}]}
+硬性要求：
+1) 输出 6-10 条，按时间先后排序，覆盖 06:00-23:00 的关键安排；不要安排 23:00-06:00（睡觉时段由基础作息自动补齐）。
+2) start/end 使用 HH:MM 24小时制，每条 20-150 分钟；placeId 只能从【可用地点】里选；activity 与 reason 使用中文。
+3) source 只能是 goal / promise / message / routine / need 之一。至少 2 条 source="goal" 来推进个人目标；如与已知消息相关，可安排 1 条 source="message" 并带上 messageId。
+4) 今天的约定必须逐条出现在 items 里，source 必须为 "promise"，带上对应的 promiseId，时间与地点必须和约定一致。
+5) 只能使用下面给出的 promiseId / messageId，禁止编造；不要输出 JSON 以外的内容。`;
+
+      const userPrompt = `【居民】${agent.name}（${agent.role}）| 性格：${agent.traits.join('、')} | 口癖：${agent.speechStyle}
+【今天】第${day}天，现在 ${timeStr}
+【个人目标】${goal?.title ?? '把今天过好'} —— ${goal?.detail ?? '照顾好自己，也和邻居们多交流。'}
+【可用地点】${placeLines}
+【基础作息（未覆盖的时段会自动沿用）】
+${routineLines}
+【最近记忆与反思】
+${memoryLines}
+【今天的约定（必须安排）】
+${promiseLines}
+【已经知道的小镇消息（可参考，不要编造消息ID）】
+${messageLines}
+请输出今天 06:00-23:00 的 JSON 日程。${this.config.disableThinking ? '/no_think' : ''}`;
+
+      const res = await fetch(`${this.config.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.config.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.55,
+          max_tokens: 760,
+          stream: false,
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      let raw = json.choices?.[0]?.message?.content ?? '';
+      raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+      const parsed = parsePlanResponse(raw, {
+        day,
+        places,
+        promiseIds: todayPromises.map((p) => p.id),
+        promises: todayPromises.map((p) => ({
+          id: p.id,
+          day: p.day,
+          startMinute: p.startMinute,
+          endMinute: p.endMinute,
+          placeId: p.placeId,
+        })),
+        messageIds: knownMessages.map((m) => m.id),
+      });
+      this.lastLatencyMs = Date.now() - startedAt;
+      if (parsed.items.length === 0) {
+        this.lastError = '每日计划响应无法解析，已使用规则兜底';
+        return { source: 'fallback', summary: '', items: [] };
+      }
+      this.lastError = null;
+      return { source: 'llm', summary: parsed.summary, items: parsed.items };
+    } catch (err) {
+      this.lastError = `每日计划生成失败 (${err instanceof Error ? err.message : '未知错误'})，已使用规则兜底`;
+      return { source: 'fallback', summary: '', items: [] };
+    }
   }
 
   private formatRetrievedMemories(memories: MemoryEntry[]): string {
@@ -282,12 +490,50 @@ export class SerialLLMQueue {
 
       const memA = this.formatRetrievedMemories(memoriesA);
       const memB = this.formatRetrievedMemories(memoriesB);
+      const messagesA = input.messagesA ?? [];
+      const messagesB = input.messagesB ?? [];
+      const gossip = input.gossip ?? null;
+      const promisePlaceIds = input.promiseContext?.places.map((p) => p.id) ?? [];
+      const formatKnown = (list: TownMessage[]) =>
+        list.length > 0
+          ? list
+              .map(
+                (m) =>
+                  `- [${m.id}]「${m.title}」${truncateText(m.content, 56)}（${
+                    MESSAGE_KIND_LABEL[m.kind]
+                  }，重要度${m.importance}）`
+              )
+              .join('\n')
+          : '- 无';
+      const gossipHardRule = gossip
+        ? `【最高优先级·传闻一致】本次偶遇刚传开消息「${gossip.message.title}」（消息ID: ${gossip.message.id}）：${gossip.fromName} 把它告诉了 ${gossip.toName}。该消息的提及要求高于对话基调：四句台词中必须至少有一句由${gossip.fromName}亲口提到这条消息（可以用自己的话，不必念标题或消息ID），且${gossip.toName}必须明确回应；即使是 clash/tense，也要一边争执一边把消息说出来，绝不能整段忽略。`
+        : '';
+      const gossipSection = gossip
+        ? `\n【本次偶遇刚刚传开的消息】${gossip.fromName} 把「${gossip.message.title}」告诉了 ${
+            gossip.toName
+          }：${gossip.message.content}（消息ID: ${gossip.message.id}）\n要求：${gossip.fromName} 必须在四句台词中亲口提到这条消息（用自己的话讲，不必念标题、不要念消息ID），${gossip.toName} 必须回应；该要求优先于基调，clash/tense 也要边争执边把消息说出来。`
+        : '';
+      const knownSection =
+        messagesA.length > 0 || messagesB.length > 0
+          ? `\n【${agentA.name}知道的传闻】\n${formatKnown(
+              messagesA
+            )}\n【${agentB.name}知道的传闻】\n${formatKnown(
+              messagesB
+            )}\n${
+              gossip
+                ? '（以上其他传闻仅作背景，不要喧宾夺主；本次刚传开的消息必须提及，见下方【必须提及】。）'
+                : '（仅作背景参考：若与当前对话自然相关可顺带一句，否则不必强塞；不得编造未列出的消息或消息ID。）'
+            }`
+          : '';
+      const mustMention = gossip
+        ? `\n【必须提及·最后提醒】四句台词里至少一句必须由${gossip.fromName}亲口提到「${gossip.message.title}」这件事（可用自己的话，不必念标题），并且${gossip.toName}要回应；即使当前基调是 ${tone} 也必须做到。听者应给出一个具体打算，并追加一行「行动: ${gossip.message.id}|居民名|行动内容」。`
+        : '';
 
       const systemPrompt = `你是微缩虚拟小镇的叙事与社交演化引擎。请根据两位居民的人设、说话口癖、当前好感度关系以及向量检索出的相关记忆，生成一段自然生动、贴合关系的4句偶遇对话（每人各说2句，每句不超过28字，不要带括号动作描写），并评估此次对话带来的好感度变化与彼此印象更新。
-【本次对话基调】${TONE_DIRECTIVE[tone]}
+${gossipHardRule ? `${gossipHardRule}\n` : ''}【本次对话基调】${TONE_DIRECTIVE[tone]}
 基调成因：${toneReasons.join('；') || '双方状态平稳'}
-硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致。
-严格按以下8行格式输出，不要输出多余内容：
+硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致；不要编造传闻。${gossip ? '若上方有【最高优先级·传闻一致】，必须履行：由传播者亲口在台词中提到该消息、听者回应；这一条优先于对话基调。' : ''}
+【固定8行】先严格按以下8行输出（不要编号、不要 markdown），前4行依次是${agentA.name}、${agentB.name}、${agentA.name}、${agentB.name}：
 ${agentA.name}: 第一句话
 ${agentB.name}: 第二句话
 ${agentA.name}: 第三句话
@@ -295,50 +541,85 @@ ${agentB.name}: 第四句话
 摘要: 一句话概括两人聊了什么（26字以内）
 好感变化: ${TONE_RANGE[tone].min}到${TONE_RANGE[tone].max}之间的整数（按本次对话实际气氛打分，负数表示关系变差）
 ${agentA.name}印象: ${agentA.name}对${agentB.name}的最新看法（18字以内）
-${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以内）`;
+${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以内）
+【可选补充行】只有确实发生时才追加在8行之后，没有就不输出；不要输出其他解释：
+约定: 发起人|对方|今天/明天|HH:MM|地点ID|活动
+  - 只有前4句台词本身已经说定才可输出1行：台词里要出现“约/一起/帮/见面/明天/等你/说好/答应/来…”等约定语义，或明确谈到要做的事；活动必须与台词里说的事一致。台词没提就绝不输出约定，禁止凭空追加。
+  - 发起人和对方必须是${agentA.name}或${agentB.name}；地点ID只能从 [${promisePlaceIds.join(
+    '、'
+  )}] 中选；时间限06:00-22:30，若约“今天”时间至少比现在（${timeStr}）晚30分钟，拿不准就约“明天”；活动不超过20字。今天=第${day}天，明天=第${day + 1}天。
+行动: 消息ID|居民名|行动内容
+  - 当对话里有人对下方给出的已知消息表现出具体打算/行动（如“打算去市集摆摊”“回头去看看”“要告诉邻居”“留意后续”等）时，应输出1条行动行（最多2行），不要省略；消息ID只能使用对话上下文里给出的ID；居民名是${agentA.name}或${agentB.name}；行动内容不超过24字。正文里不要念出消息ID。${
+    gossip
+      ? `\n  - 本次偶遇刚传开的消息被提及时，听者应给出一个具体打算，并尽量输出对应的行动行（消息ID用 ${gossip.message.id}）。`
+      : ''
+  }`;
 
       const thinkSuffix = this.config.disableThinking ? '\n/no_think' : '';
-      const userPrompt = `时间：第${day}天 ${timeStr}，地点：${placeName}
+      const baseUserPrompt = `时间：第${day}天 ${timeStr}，地点：${placeName}
 【两人关系】${relAToB.relationLabel}（当前好感度 ${relAToB.affinity}/100，已互动 ${relAToB.interactionCount} 次）
 - ${agentA.name}此前对${agentB.name}印象：${relAToB.impression}
 - ${agentB.name}此前对${agentA.name}印象：${relBToA.impression}
 
 【${agentA.name}】${agentA.role}（${agentA.bio}）| 性格：${agentA.traits.join('、')} | 口癖：${agentA.speechStyle}
-当前动作：${agentA.currentActivity} | 状态：精力${Math.round(agentA.mood.energy)} 压力${Math.round(agentA.mood.stress)} | 缺点：${agentA.flaw} | 检索到的相关记忆：${memA}
+当前动作：${agentA.currentActivity} | 状态：精力${Math.round(agentA.mood.energy)} 压力${Math.round(agentA.mood.stress)} 饱腹${Math.round(agentA.mood.satiety)} 心情${Math.round(agentA.mood.happiness)} | 缺点：${agentA.flaw} | 检索到的相关记忆：${memA}
 
 【${agentB.name}】${agentB.role}（${agentB.bio}）| 性格：${agentB.traits.join('、')} | 口癖：${agentB.speechStyle}
-当前动作：${agentB.currentActivity} | 状态：精力${Math.round(agentB.mood.energy)} 压力${Math.round(agentB.mood.stress)} | 缺点：${agentB.flaw} | 检索到的相关记忆：${memB}${thinkSuffix}`;
+当前动作：${agentB.currentActivity} | 状态：精力${Math.round(agentB.mood.energy)} 压力${Math.round(agentB.mood.stress)} 饱腹${Math.round(agentB.mood.satiety)} 心情${Math.round(agentB.mood.happiness)} | 缺点：${agentB.flaw} | 检索到的相关记忆：${memB}${knownSection}${gossipSection}${mustMention}${thinkSuffix}`;
 
-      const res = await fetch(`${this.config.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: this.config.model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: this.config.temperature,
-          max_tokens: this.config.maxTokens,
-          stream: false,
-        }),
-        signal: AbortSignal.timeout(28000),
-      });
+      // Non-gossip dialogues get one attempt. Gossip dialogues may retry once when
+      // the model ignores the mandatory rumour mention; if the retry still omits
+      // it, the rule template replaces the dialogue so the recorded spread chain
+      // and what the radio actually plays stay consistent.
+      const maxAttempts = gossip ? 2 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const retryNote =
+          attempt > 0 && gossip
+            ? `\n\n【重试·必须修正】上一版四句台词完全没有提到「${gossip.message.title}」（消息ID: ${gossip.message.id}），不合格。请重写四句台词：${gossip.fromName} 必须亲口用自然的话提到这条消息（不必念标题，可用“听说/刚听讲/市集/银杏广场”等说法），${gossip.toName} 必须回应；即使基调是 clash 也要边争执边把消息说出来。8行格式、摘要、好感变化、印象与基调保持不变。${this.config.disableThinking ? '/no_think' : ''}`
+            : '';
+        const res = await fetch(`${this.config.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: this.config.model,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: `${baseUserPrompt}${retryNote}` },
+            ],
+            temperature:
+              attempt === 0 ? this.config.temperature : Math.min(this.config.temperature, 0.55),
+            max_tokens: this.config.maxTokens,
+            stream: false,
+          }),
+          signal: AbortSignal.timeout(28000),
+        });
 
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const json = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        let raw = json.choices?.[0]?.message?.content ?? '';
+        raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+        const parsed = this.parseDialogueOutput(raw, input);
+        if (!gossip || dialogueMentionsGossip(parsed.turns, gossip.message, gossip.fromId)) {
+          this.lastLatencyMs = Date.now() - startedAt;
+          this.lastError = null;
+          return parsed;
+        }
+        this.lastError = `对话未提及正在传播的消息「${gossip.message.title}」，${
+          attempt + 1 < maxAttempts ? '重试一次' : '改用规则模板兜底'
+        }`;
       }
-
-      const json = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      let raw = json.choices?.[0]?.message?.content ?? '';
-      raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-
-      const parsed = this.parseDialogueOutput(raw, input);
+      if (gossip) {
+        this.lastLatencyMs = Date.now() - startedAt;
+        return this.generateFallbackDialogue(input, { allowPromise: false });
+      }
       this.lastLatencyMs = Date.now() - startedAt;
-      this.lastError = null;
-      return parsed;
+      return this.generateFallbackDialogue(input);
     } catch (err) {
       this.lastError = `推理请求失败 (${err instanceof Error ? err.message : '未知错误'})，本次使用规则模板`;
       return this.generateFallbackDialogue(input);
@@ -358,6 +639,16 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
     let affinityDelta = Math.round((range.min + range.max) / 2);
     let impAB = relAToB.impression;
     let impBA = relBToA.impression;
+    let promiseCandidate: PromiseDraft | null = null;
+    const actions: DialogueActionDraft[] = [];
+    const knownMessagePool: TownMessage[] = [];
+    for (const m of [
+      ...(input.messagesA ?? []),
+      ...(input.messagesB ?? []),
+      ...(input.gossip ? [input.gossip.message] : []),
+    ]) {
+      if (!knownMessagePool.some((x) => x.id === m.id)) knownMessagePool.push(m);
+    }
 
     for (const line of lines) {
       const colonIdx = line.search(/[:：]/);
@@ -369,7 +660,45 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
         .replace(/^[“"「]|[”"」]$/g, '');
       if (!val) continue;
 
-      if (/^(?:摘要|总结|Summary)$/i.test(key)) {
+      if (/^约定/.test(key)) {
+        if (!promiseCandidate && input.promiseContext) {
+          const draft = parsePromiseDirective(val, input.promiseContext);
+          // Grounding is checked after all turns are parsed (the 约定 line may
+          // appear before or after the four dialogue lines).
+          if (draft) promiseCandidate = draft;
+        }
+        continue;
+      } else if (/^(?:行动|行为)/.test(key) || /(?:行动|行为)\s*\d*$/.test(key)) {
+        const parts = val.split(/[|｜]/).map((s) => s.trim());
+        if (parts.length < 3) continue;
+        const ref = parts[0];
+        const agentRaw = parts[1];
+        const description = truncateText(parts.slice(2).join('|'), 30);
+        const message =
+          knownMessagePool.find((m) => m.id === ref) ??
+          knownMessagePool.find(
+            (m) =>
+              m.title === ref ||
+              (ref.length >= 2 && (m.title.includes(ref) || ref.includes(m.title)))
+          );
+        const actor = [agentA, agentB].find(
+          (a) => a.name === agentRaw || a.id === agentRaw || agentRaw.includes(a.name)
+        );
+        if (
+          message &&
+          actor &&
+          Array.from(description).length >= 2 &&
+          !actions.some(
+            (x) =>
+              x.messageId === message.id &&
+              x.agentName === actor.name &&
+              x.description === description
+          )
+        ) {
+          actions.push({ messageId: message.id, agentName: actor.name, description });
+        }
+        continue;
+      } else if (/^(?:摘要|总结|Summary)$/i.test(key)) {
         summary = val;
       } else if (/好感|关系变化|delta/i.test(key)) {
         const m = val.match(/[+-]?\d+/);
@@ -394,6 +723,12 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
     const clippedTurns = turns.slice(0, 4);
     const cleanSummary =
       summary || `在${placeName}聊了“${clippedTurns[0].text.slice(0, 16)}”等话题。`;
+    // Only keep an appointment the four dialogue turns actually support. A clash
+    // conversation about soup/articles must never spawn a random 「摆摊」约定.
+    const promise =
+      promiseCandidate && isPromiseGroundedInDialogue(clippedTurns, promiseCandidate)
+        ? promiseCandidate
+        : null;
 
     return {
       source: 'llm',
@@ -403,6 +738,8 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（18字以�
       affinityDelta,
       impressionAToB: impAB,
       impressionBToA: impBA,
+      promise,
+      actions: actions.slice(0, 4),
     };
   }
 
@@ -487,11 +824,37 @@ ${relLines}${thinkSuffix}`;
     }
   }
 
-  private generateFallbackDialogue(input: DialogueInput): DialogueResult {
+  private generateFallbackDialogue(
+    input: DialogueInput,
+    options?: { allowPromise?: boolean }
+  ): DialogueResult {
     const { agentA, agentB, relAToB, relBToA, placeName } = input;
     const actA = agentA.currentActivity.replace(/^在.+?(?:里|中)?/, '');
     const actB = agentB.currentActivity.replace(/^在.+?(?:里|中)?/, '');
     const closeFriend = relAToB.affinity >= 75;
+    const allowPromise = options?.allowPromise !== false;
+    const gossip = input.gossip ?? null;
+    const messagesA = input.messagesA ?? [];
+    const messagesB = input.messagesB ?? [];
+    const actions: DialogueActionDraft[] = [];
+
+    // A fallback conversation can only mention a non-gossip message when BOTH
+    // participants already know it (otherwise the listener would talk about
+    // something they have no way of knowing). A gossip message is always fair
+    // game: the listener just heard it from the teller.
+    const sharedKnown =
+      messagesA.find(
+        (m) => m.status === 'active' && messagesB.some((other) => other.id === m.id)
+      ) ?? null;
+    const topic =
+      gossip?.message ?? (input.tone === 'warm' || input.tone === 'neutral' ? sharedKnown : null);
+
+    let turns: Array<{ speakerId: string; speakerName: string; text: string }>;
+    let summaryForA = '';
+    let summaryForB = '';
+    let affinityDelta = 1;
+    let impressionAToB = relAToB.impression;
+    let impressionBToA = relBToA.impression;
 
     if (input.tone !== 'warm') {
       const range = TONE_RANGE[input.tone];
@@ -518,75 +881,158 @@ ${relLines}${thinkSuffix}`;
       const lines = scripts[input.tone as 'neutral' | 'tense' | 'clash'];
       const speakers = [agentA, agentB, agentA, agentB];
       const bad = input.tone !== 'neutral';
-      return {
-        source: 'fallback',
-        turns: lines.map((text, i) => ({
-          speakerId: speakers[i].id,
-          speakerName: speakers[i].name,
-          text,
-        })),
-        summaryForA: `在${placeName}和${agentB.name}${bad ? '发生了不愉快' : '客套寒暄了几句'}。`,
-        summaryForB: `在${placeName}和${agentA.name}${bad ? '发生了不愉快' : '客套寒暄了几句'}。`,
-        affinityDelta: Math.round((range.min + range.max) / 2),
-        impressionAToB: bad ? `${agentB.name}最近有点让人不耐烦` : relAToB.impression,
-        impressionBToA: bad ? `${agentA.name}说话太冲了` : relBToA.impression,
-      };
+      turns = lines.map((text, i) => ({
+        speakerId: speakers[i].id,
+        speakerName: speakers[i].name,
+        text,
+      }));
+      summaryForA = `在${placeName}和${agentB.name}${bad ? '发生了不愉快' : '客套寒暄了几句'}。`;
+      summaryForB = `在${placeName}和${agentA.name}${bad ? '发生了不愉快' : '客套寒暄了几句'}。`;
+      affinityDelta = Math.round((range.min + range.max) / 2);
+      impressionAToB = bad ? `${agentB.name}最近有点让人不耐烦` : relAToB.impression;
+      impressionBToA = bad ? `${agentA.name}说话太冲了` : relBToA.impression;
+    } else {
+      turns = closeFriend
+        ? [
+            {
+              speakerId: agentA.id,
+              speakerName: agentA.name,
+              text: `${agentB.name}！咱俩还真是默契，在${placeName}又碰上啦。`,
+            },
+            {
+              speakerId: agentB.id,
+              speakerName: agentB.name,
+              text: `哈哈是呀，我正${actB || '忙着呢'}，你那边${actA || '进展'}怎么样？`,
+            },
+            {
+              speakerId: agentA.id,
+              speakerName: agentA.name,
+              text: `挺顺利的！等晚上空了咱们再好好细聊。`,
+            },
+            {
+              speakerId: agentB.id,
+              speakerName: agentB.name,
+              text: `一言为定，到时候给你带点好东西！`,
+            },
+          ]
+        : [
+            {
+              speakerId: agentA.id,
+              speakerName: agentA.name,
+              text: `嗨${agentB.name}，真巧在${placeName}碰到你！`,
+            },
+            {
+              speakerId: agentB.id,
+              speakerName: agentB.name,
+              text: `你好呀${agentA.name}，我正准备${actB || '待一会儿'}呢。`,
+            },
+            {
+              speakerId: agentA.id,
+              speakerName: agentA.name,
+              text: `我刚在${actA || '忙手头的事'}，今天小镇氛围真不错。`,
+            },
+            {
+              speakerId: agentB.id,
+              speakerName: agentB.name,
+              text: `是呀，有空常来聊聊！`,
+            },
+          ];
+      summaryForA = `在${placeName}偶遇${agentB.name}，愉快寒暄并聊了各自近况。`;
+      summaryForB = `在${placeName}偶遇${agentA.name}，愉快寒暄并聊了各自近况。`;
+      affinityDelta = 1;
+      impressionAToB = relAToB.impression;
+      impressionBToA = relBToA.impression;
     }
 
-    const turns = closeFriend
-      ? [
-          {
-            speakerId: agentA.id,
-            speakerName: agentA.name,
-            text: `${agentB.name}！咱俩还真是默契，在${placeName}又碰上啦。`,
-          },
-          {
-            speakerId: agentB.id,
-            speakerName: agentB.name,
-            text: `哈哈是呀，我正${actB || '忙着呢'}，你那边${actA || '进展'}怎么样？`,
-          },
-          {
-            speakerId: agentA.id,
-            speakerName: agentA.name,
-            text: `挺顺利的！等晚上空了咱们再好好细聊。`,
-          },
-          {
-            speakerId: agentB.id,
-            speakerName: agentB.name,
+    // Rule fallback for appointments: close friends having a warm chat may agree
+    // to meet tomorrow afternoon. The world dedupes and re-validates it.
+    let promise: PromiseDraft | null = null;
+    const ctx = input.promiseContext;
+    if (
+      allowPromise &&
+      ctx &&
+      input.tone === 'warm' &&
+      closeFriend &&
+      ctx.currentMinute < 20 * 60 &&
+      Math.random() < 0.22
+    ) {
+      const place =
+        ctx.places.find((p) => p.id === 'park') ??
+        ctx.places.find((p) => !p.id.startsWith('home_')) ??
+        ctx.places[0];
+      if (place) {
+        const start = 16 * 60;
+        promise = {
+          makerId: agentA.id,
+          makerName: agentA.name,
+          partnerId: agentB.id,
+          partnerName: agentB.name,
+          day: ctx.currentDay + 1,
+          startMinute: start,
+          endMinute: start + 60,
+          placeId: place.id,
+          placeName: place.name,
+          activity: '一起散步聊聊近况',
+        };
+        if (closeFriend && turns.length >= 4) {
+          turns[2] = {
+            ...turns[2],
+            text: `那明天下午四点，${place.name}见，一起散散步？`,
+          };
+          turns[3] = {
+            ...turns[3],
             text: `一言为定，到时候给你带点好东西！`,
-          },
-        ]
-      : [
-          {
-            speakerId: agentA.id,
-            speakerName: agentA.name,
-            text: `嗨${agentB.name}，真巧在${placeName}碰到你！`,
-          },
-          {
-            speakerId: agentB.id,
-            speakerName: agentB.name,
-            text: `你好呀${agentA.name}，我正准备${actB || '待一会儿'}呢。`,
-          },
-          {
-            speakerId: agentA.id,
-            speakerName: agentA.name,
-            text: `我刚在${actA || '忙手头的事'}，今天小镇氛围真不错。`,
-          },
-          {
-            speakerId: agentB.id,
-            speakerName: agentB.name,
-            text: `是呀，有空常来聊聊！`,
-          },
-        ];
+          };
+        }
+      }
+    }
+
+    // Mention the propagating / shared message naturally, so even in rule-based
+    // fallback mode the rumour chain is visible in the dialogue text.
+    if (topic) {
+      const shortTitle = truncateText(topic.title, 12);
+      const brief = truncateText(topic.content, 22);
+      let anchor = 0;
+      if (gossip) {
+        const found = turns.findIndex(
+          (t, i) =>
+            t.speakerId === gossip.fromId &&
+            i + 1 < turns.length &&
+            turns[i + 1].speakerId === gossip.toId
+        );
+        if (found >= 0) anchor = found;
+      }
+      const mention = `对了，听说「${shortTitle}」——${brief}。`;
+      turns = turns.map((t, i) => {
+        if (i === anchor) return { ...t, text: `${t.text}${mention}` };
+        if (i === anchor + 1) return { ...t, text: `「${shortTitle}」？${t.text}` };
+        return t;
+      });
+      const actorId = gossip?.toId ?? turns[anchor + 1]?.speakerId ?? agentA.id;
+      const actor = [agentA, agentB].find((a) => a.id === actorId) ?? agentA;
+      actions.push({
+        messageId: topic.id,
+        agentName: actor.name,
+        description: `留意「${shortTitle}」的后续，也讲给邻居听`,
+      });
+    }
+
+    // Belt and braces: the fallback template only proposes a promise when its
+    // own turns already say it (close-friend branch rewrites turns 2/3 below).
+    if (promise && !isPromiseGroundedInDialogue(turns, promise)) {
+      promise = null;
+    }
 
     return {
       source: 'fallback',
       turns,
-      summaryForA: `在${placeName}偶遇${agentB.name}，愉快寒暄并聊了各自近况。`,
-      summaryForB: `在${placeName}偶遇${agentA.name}，愉快寒暄并聊了各自近况。`,
-      affinityDelta: 1,
-      impressionAToB: relAToB.impression,
-      impressionBToA: relBToA.impression,
+      summaryForA,
+      summaryForB,
+      affinityDelta,
+      impressionAToB,
+      impressionBToA,
+      promise,
+      actions,
     };
   }
 }

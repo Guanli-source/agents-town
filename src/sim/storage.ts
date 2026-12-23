@@ -1,18 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeGoal, normalizeMood } from './agents.js';
+import { normalizeDailyPlan } from './planning.js';
 import {
+  AgentGoal,
   AgentState,
   ConversationRecord,
   ConversationTurn,
+  DailyPlan,
   DialogueTone,
   MoodState,
   LLMConfig,
   MemoryEntry,
   PersistenceInfo,
   Point,
+  PromiseRecord,
   RelationshipEdge,
   ScheduleItem,
+  TownMessage,
 } from './types.js';
 
 export interface LoadedWorldState {
@@ -25,6 +31,8 @@ export interface LoadedWorldState {
   agents: AgentState[];
   relationships: RelationshipEdge[];
   conversations: ConversationRecord[];
+  promises: PromiseRecord[];
+  messages: TownMessage[];
 }
 
 interface StoredProfile {
@@ -37,6 +45,8 @@ interface StoredProfile {
   workPlaceIds?: string[];
   interruptSensitivity?: number;
   mood?: MoodState;
+  goal?: AgentGoal;
+  dailyPlan?: DailyPlan | null;
   homeId: string;
   schedule: ScheduleItem[];
 }
@@ -153,6 +163,22 @@ export class TownStorage {
 
       CREATE INDEX IF NOT EXISTS idx_turns_conv
         ON conversation_turns(conversation_id, turn_index ASC);
+
+      CREATE TABLE IF NOT EXISTS promises (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT UNIQUE NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT UNIQUE NOT NULL,
+        data_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Non-destructive column migrations for existing town.sqlite databases
@@ -165,6 +191,9 @@ export class TownStorage {
     this.ensureColumn('conversations', 'retrieved_count', 'INTEGER');
     this.ensureColumn('conversations', 'tone', 'TEXT');
     this.ensureColumn('conversations', 'tone_reasons', 'TEXT');
+
+    // New tables are created above with IF NOT EXISTS, so old saves migrate
+    // automatically without touching existing rows.
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -230,9 +259,11 @@ export class TownStorage {
         flaw: profile.flaw || tpl?.flaw || '无明显缺点',
         workPlaceIds: profile.workPlaceIds || tpl?.workPlaceIds || [],
         interruptSensitivity: profile.interruptSensitivity ?? tpl?.interruptSensitivity ?? 0.5,
-        mood: profile.mood || tpl?.mood || { energy: 80, stress: 25 },
+        mood: normalizeMood(profile.mood ?? tpl?.mood),
+        goal: normalizeGoal(agentId, profile.goal, tpl?.goal),
+        dailyPlan: normalizeDailyPlan(profile.dailyPlan),
         homeId: profile.homeId,
-        schedule: profile.schedule,
+        schedule: Array.isArray(profile.schedule) ? profile.schedule : (tpl?.schedule ?? []),
         x: Number(row.x),
         y: Number(row.y),
         targetX: Number(row.target_x),
@@ -254,6 +285,8 @@ export class TownStorage {
     });
 
     const relationships = this.loadRelationships();
+    const promises = this.loadPromises();
+    const messages = this.loadMessages();
 
     const convRows = this.db
       .prepare(
@@ -314,6 +347,8 @@ export class TownStorage {
       agents,
       relationships,
       conversations,
+      promises,
+      messages,
     };
   }
 
@@ -370,6 +405,79 @@ export class TownStorage {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  /* ------------------------- town messages (投石) ------------------------- */
+
+  public loadMessages(limit = 120): TownMessage[] {
+    const rows = this.db
+      .prepare('SELECT data_json FROM messages ORDER BY seq DESC LIMIT ?')
+      .all(limit);
+    const messages: TownMessage[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.data_json)) as TownMessage;
+        if (parsed && typeof parsed.id === 'string') {
+          parsed.knownBy = Array.isArray(parsed.knownBy) ? parsed.knownBy : [];
+          parsed.edges = Array.isArray(parsed.edges) ? parsed.edges : [];
+          parsed.actions = Array.isArray(parsed.actions) ? parsed.actions : [];
+          messages.push(parsed);
+        }
+      } catch {
+        // Skip corrupt message rows rather than breaking world load
+      }
+    }
+    return messages;
+  }
+
+  public saveMessage(message: TownMessage): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO messages (id, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
+      )
+      .run(message.id, JSON.stringify(message), nowIso, nowIso);
+    this.markSavedNow();
+  }
+
+  /* --------------------------- promises (约定) ---------------------------- */
+
+  public loadPromises(limit = 100): PromiseRecord[] {
+    const rows = this.db
+      .prepare('SELECT data_json FROM promises ORDER BY seq DESC LIMIT ?')
+      .all(limit);
+    const promises: PromiseRecord[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.data_json)) as PromiseRecord;
+        if (
+          parsed &&
+          typeof parsed.id === 'string' &&
+          typeof parsed.makerId === 'string' &&
+          typeof parsed.partnerId === 'string' &&
+          (parsed.status === 'pending' || parsed.status === 'kept' || parsed.status === 'broken')
+        ) {
+          promises.push(parsed);
+        }
+      } catch {
+        // Skip corrupt promise rows rather than breaking world load
+      }
+    }
+    return promises;
+  }
+
+  public savePromise(promise: PromiseRecord): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO promises (id, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
+      )
+      .run(promise.id, JSON.stringify(promise), nowIso, nowIso);
+    this.markSavedNow();
   }
 
   public saveCheckpoint(params: {
@@ -450,6 +558,8 @@ export class TownStorage {
           workPlaceIds: a.workPlaceIds,
           interruptSensitivity: a.interruptSensitivity,
           mood: a.mood,
+          goal: a.goal,
+          dailyPlan: a.dailyPlan,
           homeId: a.homeId,
           schedule: a.schedule,
         };
@@ -714,6 +824,8 @@ export class TownStorage {
 
   public clearAll(): void {
     this.db.exec(`
+      DELETE FROM messages;
+      DELETE FROM promises;
       DELETE FROM conversation_turns;
       DELETE FROM conversations;
       DELETE FROM relationships;
@@ -735,7 +847,7 @@ export class TownStorage {
     const convCountRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM conversations').get();
 
     return {
-      dbFile: 'data/town.sqlite',
+      dbFile: path.relative(process.cwd(), this.dbPath).replace(/\\/g, '/') || this.dbPath,
       totalMemories: Number(memCountRow?.cnt ?? 0),
       embeddedMemories: Number(embCountRow?.cnt ?? 0),
       totalReflections: Number(refCountRow?.cnt ?? 0),

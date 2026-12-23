@@ -31,6 +31,7 @@
     </div>
 
     <div class="llm-bar">
+      <button id="btnOpenInject" class="inject-top-btn" type="button" title="向小镇投出一条消息：活动、流言、通知或突发">📣 投石问路</button>
       <div class="db-pill" title="SQLite 实时持久化存储 (data/town.sqlite)">
         <span>💾 SQLite</span>
         <span id="dbStatsText" class="db-stats">记忆 0 · 对话 0</span>
@@ -64,13 +65,23 @@
       <div id="agentStrip" class="agent-strip"></div>
 
       <div class="tabs">
-        <button id="tabAgent" class="tab-btn active">🧠 档案 & 记忆</button>
-        <button id="tabRelations" class="tab-btn">🕸️ 社交关系网</button>
-        <button id="tabRadio" class="tab-btn">📻 对话电台 <span id="convCountBadge" class="badge">0</span></button>
+        <button id="tabAgent" class="tab-btn active" type="button">🧠 档案 &amp; 记忆</button>
+        <button id="tabPlan" class="tab-btn" type="button">📅 今日计划</button>
+        <button id="tabRumors" class="tab-btn" type="button">📡 传闻链 <span id="messageCountBadge" class="badge">0</span></button>
+        <button id="tabRelations" class="tab-btn" type="button">🕸️ 社交关系网</button>
+        <button id="tabRadio" class="tab-btn" type="button">📻 对话电台 <span id="convCountBadge" class="badge">0</span></button>
       </div>
 
       <div id="panelAgent" class="tab-panel">
         <div id="agentDetail"></div>
+      </div>
+
+      <div id="panelPlan" class="tab-panel hidden">
+        <div id="planView"></div>
+      </div>
+
+      <div id="panelRumors" class="tab-panel hidden">
+        <div id="rumorsView"></div>
       </div>
 
       <div id="panelRelations" class="tab-panel hidden">
@@ -82,6 +93,99 @@
       </div>
     </aside>
   </main>
+
+  <!-- 投石问路弹窗 -->
+  <div id="injectModal" class="modal-backdrop hidden">
+    <div class="modal-card inject-card" role="dialog" aria-modal="true" aria-labelledby="injectModalTitle">
+      <div class="modal-header">
+        <h2 id="injectModalTitle">📣 投石问路</h2>
+        <button id="btnCloseInject" class="icon-btn" type="button" aria-label="关闭投石问路弹窗">✕</button>
+      </div>
+      <form id="injectForm" novalidate>
+        <div class="modal-body inject-body">
+          <p class="modal-tip">
+            往小镇的湖面投一颗石子：它会变成居民之间口耳相传的
+            <strong>活动 / 流言 / 通知 / 突发</strong>。居民会据此行动、调整今日计划，甚至许下约定。
+          </p>
+
+          <div class="preset-row inject-presets">
+            <span>快捷预设：</span>
+            <button type="button" class="chip-btn" data-inject-preset="market">🎪 秋季市集</button>
+            <button type="button" class="chip-btn" data-inject-preset="blackout">⚡ 工坊停电</button>
+          </div>
+
+          <label class="field">
+            <span>标题 / 消息简称 <em class="field-optional">选填，留空将取内容开头</em></span>
+            <input id="injectTitle" type="text" maxlength="40" placeholder="如：秋季市集" autocomplete="off" />
+          </label>
+
+          <label class="field">
+            <span>消息内容 <em class="field-required">必填</em></span>
+            <textarea id="injectContent" rows="3" maxlength="240" placeholder="写下居民们会怎么听说这件事…"></textarea>
+          </label>
+
+          <div class="inject-grid">
+            <label class="field">
+              <span>消息类型</span>
+              <select id="injectKind">
+                <option value="event">🎉 活动 event</option>
+                <option value="rumor">🗣️ 流言 rumor</option>
+                <option value="notice">📌 通知 notice</option>
+                <option value="incident">⚠️ 突发 incident</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>重要度 <strong id="injectImportanceValue" class="importance-value">7</strong> / 10</span>
+              <input id="injectImportance" type="range" min="1" max="10" step="1" value="7" />
+            </label>
+          </div>
+
+          <div class="field">
+            <span>投喂方式</span>
+            <div class="inject-mode-row" role="radiogroup" aria-label="投喂方式">
+              <label class="inject-mode-option">
+                <input type="radio" name="injectMode" value="whisper" />
+                <span>🤫 私语某人</span>
+              </label>
+              <label class="inject-mode-option">
+                <input type="radio" name="injectMode" value="post" />
+                <span>📜 张贴某地</span>
+              </label>
+              <label class="inject-mode-option">
+                <input type="radio" name="injectMode" value="broadcast" checked />
+                <span>📢 全镇公告</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="inject-target-row">
+            <label class="field hidden" id="injectAgentField">
+              <span>私语对象（居民）</span>
+              <select id="injectTargetAgent">
+                <option value="">请选择要私语的居民…</option>
+              </select>
+            </label>
+            <label class="field hidden" id="injectPlaceField">
+              <span>张贴地点</span>
+              <select id="injectTargetPlace">
+                <option value="">请选择张贴地点…</option>
+              </select>
+            </label>
+            <div id="injectBroadcastHint" class="inject-broadcast-hint">
+              📢 全镇公告：所有居民会立刻听说这条消息，随后在偶遇中继续口耳相传。
+            </div>
+          </div>
+
+          <div id="injectError" class="inject-error hidden" role="alert"></div>
+        </div>
+        <div class="modal-footer inject-footer">
+          <span class="inject-foot-hint">投出后将自动打开「📡 传闻链」</span>
+          <button id="btnCancelInject" type="button" class="secondary-btn">取消</button>
+          <button id="btnSubmitInject" type="submit" class="primary-btn inject-submit">📣 投出石子</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- 本地 LLM 配置抽屉弹窗 -->
   <div id="llmModal" class="modal-backdrop hidden">
@@ -130,6 +234,8 @@
       </div>
     </div>
   </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script type="module" src="/dist/client/app.js"></script>
 </body>

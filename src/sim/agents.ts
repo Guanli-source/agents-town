@@ -1,4 +1,72 @@
-import { AgentState, Place, RelationshipEdge } from './types.js';
+import { AgentGoal, AgentState, MoodState, Place, RelationshipEdge } from './types.js';
+
+/** Default five-dimensional mood for residents without a saved mood. */
+export const DEFAULT_MOOD: MoodState = {
+  energy: 82,
+  stress: 22,
+  satiety: 76,
+  social: 72,
+  happiness: 72,
+};
+
+export function clampMoodValue(value: number, min = 4, max = 100): number {
+  if (!Number.isFinite(value)) return Math.round((min + max) / 2);
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Backward-compatible mood normalization: old saves only had energy/stress, so
+ * satiety/social/happiness get sensible upper-middle defaults. A missing
+ * happiness value is derived from the existing energy/stress so old residents do
+ * not start out cheerful while exhausted or stressed.
+ */
+export function normalizeMood(raw?: Partial<MoodState> | null): MoodState {
+  const energy = clampMoodValue(
+    typeof raw?.energy === 'number' ? raw.energy : DEFAULT_MOOD.energy
+  );
+  const stress = clampMoodValue(
+    typeof raw?.stress === 'number' ? raw.stress : DEFAULT_MOOD.stress
+  );
+  const satiety = clampMoodValue(
+    typeof raw?.satiety === 'number' ? raw.satiety : DEFAULT_MOOD.satiety
+  );
+  const social = clampMoodValue(
+    typeof raw?.social === 'number' ? raw.social : DEFAULT_MOOD.social
+  );
+  const derivedHappiness = clampMoodValue(
+    72 - (stress - 20) * 0.35 + (energy - 80) * 0.1,
+    38,
+    88
+  );
+  const happiness = clampMoodValue(
+    typeof raw?.happiness === 'number' ? raw.happiness : derivedHappiness
+  );
+  return { energy, stress, satiety, social, happiness };
+}
+
+/** Fallback goal used when neither profile nor template carries one. */
+export function normalizeGoal(
+  agentId: string,
+  raw?: Partial<AgentGoal> | null,
+  fallback?: AgentGoal | null
+): AgentGoal {
+  const title = typeof raw?.title === 'string' ? raw.title.trim() : '';
+  if (title) {
+    return {
+      id: typeof raw?.id === 'string' && raw.id ? raw.id : `goal-${agentId}`,
+      title,
+      detail: typeof raw?.detail === 'string' ? raw.detail.trim() : '',
+    };
+  }
+  if (fallback && fallback.title) {
+    return { id: fallback.id || `goal-${agentId}`, title: fallback.title, detail: fallback.detail || '' };
+  }
+  return {
+    id: `goal-${agentId}`,
+    title: '认真过好今天，和邻居们多聊聊',
+    detail: '把手头的事做好，也记得关心身边的人。',
+  };
+}
 
 export function createInitialAgents(places: Place[]): AgentState[] {
   const spotOf = (placeId: string, idx: number) => {
@@ -26,6 +94,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       | 'lastReflectionDay'
       | 'overrideGoal'
       | 'mood'
+      | 'dailyPlan'
     >
   > = [
     {
@@ -41,6 +110,11 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       workPlaceIds: ['cafe'],
       interruptSensitivity: 0.5,
       homeId: 'home_oak',
+      goal: {
+        id: 'goal-linxia',
+        title: '办一场手冲咖啡品鉴会',
+        detail: '让三位常客各带一支豆子来盲品，把大家的反馈写进新豆单，让晨光咖啡馆成为小镇的会客厅。',
+      },
       schedule: [
         { startHour: 0, endHour: 7, placeId: 'home_oak', activity: '在橡木屋熟睡休息', emoji: '💤' },
         { startHour: 7, endHour: 12, placeId: 'cafe', activity: '在吧台冲煮手冲咖啡、招呼早客', emoji: '☕' },
@@ -74,6 +148,11 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       workPlaceIds: ['studio'],
       interruptSensitivity: 1.0,
       homeId: 'home_pine',
+      goal: {
+        id: 'goal-chenmo',
+        title: '让像素游戏 Demo 在工坊跑起来',
+        detail: '把寻路算法和本地小模型接进游戏，邀请苏晴来看角色立绘，也听听周伯和许诺的意见。',
+      },
       schedule: [
         { startHour: 0, endHour: 8, placeId: 'home_pine', activity: '在松果屋补觉', emoji: '💤' },
         { startHour: 8, endHour: 10, placeId: 'cafe', activity: '买冰美式提神并翻看技术博客', emoji: '☕' },
@@ -107,6 +186,11 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       workPlaceIds: ['cafe', 'studio'],
       interruptSensitivity: 0.7,
       homeId: 'home_oak',
+      goal: {
+        id: 'goal-suqing',
+        title: '完成绘本《小镇的秋天》三页上色',
+        detail: '去广场和咖啡馆采风找光影灵感，傍晚把稿子拿给陈默看，赶上绘本截稿日。',
+      },
       schedule: [
         { startHour: 0, endHour: 8, placeId: 'home_oak', activity: '在房间安睡', emoji: '💤' },
         { startHour: 8, endHour: 10, placeId: 'bakery', activity: '买刚出炉的可颂并画橱窗速写', emoji: '🥐' },
@@ -140,6 +224,11 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       workPlaceIds: ['library'],
       interruptSensitivity: 0.4,
       homeId: 'home_moss',
+      goal: {
+        id: 'goal-zhoubo',
+        title: '为图书馆办一场小镇记忆展',
+        detail: '整理地方志与老照片，邀请许诺帮忙记录口述史，让年轻人也愿意走进图书馆。',
+      },
       schedule: [
         { startHour: 0, endHour: 6, placeId: 'home_moss', activity: '早睡早起休息中', emoji: '💤' },
         { startHour: 6, endHour: 8, placeId: 'park', activity: '在银杏广场晨练散步', emoji: '🍃' },
@@ -174,6 +263,11 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       workPlaceIds: ['bakery', 'bistro'],
       interruptSensitivity: 0.6,
       homeId: 'home_breeze',
+      goal: {
+        id: 'goal-ajie',
+        title: '用秋季新菜征服小镇的胃',
+        detail: '白天研发一款南瓜肉桂卷，傍晚在酒馆请邻居试吃，听听大家对酸甜咸辣的真实意见。',
+      },
       schedule: [
         { startHour: 0, endHour: 6, placeId: 'home_breeze', activity: '在晚风阁楼休息', emoji: '💤' },
         { startHour: 6, endHour: 13, placeId: 'bakery', activity: '揉面烘烤酸种面包与肉桂卷', emoji: '🔥' },
@@ -206,6 +300,11 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       workPlaceIds: ['studio', 'library'],
       interruptSensitivity: 0.5,
       homeId: 'home_breeze',
+      goal: {
+        id: 'goal-xunuo',
+        title: '完成《小镇创造者们》专栏初稿',
+        detail: '走访林夏、陈默和阿杰，记下他们认真做事的瞬间，周五前交出一篇有温度的观察。',
+      },
       schedule: [
         { startHour: 0, endHour: 8, placeId: 'home_breeze', activity: '在阁楼休息', emoji: '💤' },
         { startHour: 8, endHour: 11, placeId: 'cafe', activity: '边喝拿铁边观察晨间小镇百态', emoji: '☕' },
@@ -250,8 +349,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       conversationId: null,
       socialCooldownUntilTick: 0,
       lastReflectionDay: 0,
-      mood: { energy: 85, stress: 20 },
+      mood: { ...DEFAULT_MOOD },
       overrideGoal: null,
+      dailyPlan: null,
     };
   });
 }
