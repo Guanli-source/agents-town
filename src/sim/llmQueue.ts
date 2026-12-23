@@ -87,18 +87,59 @@ export const TONE_DIRECTIVE: Record<DialogueTone, string> = {
   warm: '气氛轻松融洽，可以有玩笑和互相关心',
   neutral: '气氛平淡客套，话不多，各忙各的，没有明显热络，不要互相夸奖',
   tense:
-    '气氛有些别扭：至少一方态度冷淡、敲衍、带刺或不耐烦，另一方会感到不舒服；不要强行和解，结尾可以尴尬或不欢而散',
+    '气氛有些别扭：至少一方态度冷淡、敲衍、带刺或不耐烦，另一方会感到不舒服；把话说完，保持完整句子，不要只甩短句；不要强行和解，结尾可以尴尬或不欢而散',
   clash:
-    '发生明显争执或互相顶撞，语气可以尖锐，直接指出对方让自己不满的具体行为，不要强行和好，结尾可以拂袖而去',
+    '发生明显争执或互相顶撞，语气可以尖锐，直接指出对方让自己不满的具体行为、原因和感受，把话说完，不要只甩一句短骂；不要强行和好，结尾可以拂袖而去',
 };
 
 /** Bounds for one encounter dialogue. The model is asked for 6 lines (3 each) by default. */
 export const DIALOGUE_TURNS_MIN = 4;
 export const DIALOGUE_TURNS_MAX = 8;
 export const DIALOGUE_TURNS_DEFAULT = 6;
-export const DIALOGUE_TURN_SOFT_MIN_CHARS = 25;
-export const DIALOGUE_TURN_SOFT_MAX_CHARS = 55;
-export const DIALOGUE_TURN_HARD_MAX_CHARS = 60;
+export const DIALOGUE_TURN_SOFT_MIN_CHARS = 30;
+export const DIALOGUE_TURN_SOFT_MAX_CHARS = 65;
+export const DIALOGUE_TURN_HARD_MAX_CHARS = 75;
+export const DIALOGUE_MIN_TOKEN_BUDGET = 1100;
+/** Quality floor used by the one automatic rewording retry (not a hard truncation). */
+export const DIALOGUE_TURN_MIN_VALID_CHARS = 20;
+export const DIALOGUE_AVG_MIN_CHARS = 30;
+
+export interface DialogueLengthStats {
+  count: number;
+  totalChars: number;
+  averageChars: number;
+  minChars: number;
+  maxChars: number;
+}
+
+/**
+ * Count Chinese characters (code points) per turn, excluding the speaker name.
+ * Used to detect the 4B model falling back to terse 20-ish-character conflict
+ * lines even when the prompt asks for natural, complete sentences.
+ */
+export function measureDialogueLength(
+  turns: Array<{ text: string }>
+): DialogueLengthStats {
+  const lengths = turns.map((t) => Array.from(t.text ?? '').length);
+  if (lengths.length === 0) {
+    return { count: 0, totalChars: 0, averageChars: 0, minChars: 0, maxChars: 0 };
+  }
+  const totalChars = lengths.reduce((sum, n) => sum + n, 0);
+  return {
+    count: lengths.length,
+    totalChars,
+    averageChars: totalChars / lengths.length,
+    minChars: Math.min(...lengths),
+    maxChars: Math.max(...lengths),
+  };
+}
+
+/** A retry is requested when any line is clipped short or the mean is below 30 chars. */
+export function isDialogueLengthAcceptable(turns: Array<{ text: string }>): boolean {
+  if (turns.length < DIALOGUE_TURNS_MIN) return false;
+  const stats = measureDialogueLength(turns);
+  return stats.minChars >= DIALOGUE_TURN_MIN_VALID_CHARS && stats.averageChars >= DIALOGUE_AVG_MIN_CHARS;
+}
 
 export interface DialogueResult {
   source: 'llm' | 'fallback';
@@ -138,7 +179,7 @@ export class SerialLLMQueue {
     model: process.env.LLM_MODEL || 'qwen/qwen3-4b',
     embeddingModel:
       process.env.LLM_EMBEDDING_MODEL || 'text-embedding-nomic-embed-text-v1.5',
-    maxTokens: 900,
+    maxTokens: 1100,
     temperature: 0.75,
     disableThinking: true,
   };
@@ -542,7 +583,7 @@ ${messageLines}
 ${gossipHardRule ? `${gossipHardRule}\n` : ''}【本次对话基调】${TONE_DIRECTIVE[tone]}
 基调成因：${toneReasons.join('；') || '双方状态平稳'}
 硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致；不要编造传闻；角色性别以【居民】信息为准，台词和称谓要符合各自性别。${gossip ? '若上方有【最高优先级·传闻一致】，必须履行：由传播者亲口在台词中提到该消息、听者回应；这一条优先于对话基调。' : ''}
-【台词长度与节奏】默认写 6 句（${agentA.name}、${agentB.name} 各 3 句）；话题丰富时可写到 8 句（各 4 句）；轻松寒暄或激烈冲突可只写 4 句（各 2 句）。台词必须严格交替，${agentA.name} 先说。每句以 ${DIALOGUE_TURN_SOFT_MIN_CHARS}–${DIALOGUE_TURN_SOFT_MAX_CHARS} 字为主、最多 ${DIALOGUE_TURN_HARD_MAX_CHARS} 字：要像真人自然说出口，允许 1–2 个短句，不要为了省字写成电报或半截话，也不要写成一段独白；不要带括号动作描写。
+【台词长度与节奏】默认写 6 句（${agentA.name}、${agentB.name} 各 3 句）；话题丰富时可写到 8 句（各 4 句）；轻松寒暄或激烈冲突可只写 4 句（各 2 句）。台词必须严格交替，${agentA.name} 先说。每句必须 ${DIALOGUE_TURN_SOFT_MIN_CHARS}–${DIALOGUE_TURN_SOFT_MAX_CHARS} 字、最多 ${DIALOGUE_TURN_HARD_MAX_CHARS} 字（含标点）；任何一句少于 ${DIALOGUE_TURN_SOFT_MIN_CHARS} 字都不合格。要像真人自然说出口，允许 1–2 个短句，但不要为了省字写成电报或半截话，也不要写成一段独白；不要带括号动作描写。写完后逐句自检字数，过短的句子要扩写完整；即使 clash/tense 的台词也要把不满说完整，不能只甩一句短骂。
 【台词区】先输出 4–8 行台词（默认 6 行，不要编号、不要 markdown），严格按 ${agentA.name}、${agentB.name}、${agentA.name}、${agentB.name}…交替：
 ${agentA.name}: 第一句台词
 ${agentB.name}: 第二句台词
@@ -552,10 +593,10 @@ ${agentA.name}: 第五句台词
 ${agentB.name}: 第六句台词
 （只写 4 句时到第四句结束；写 8 句时继续按同样格式追加第 7、8 句）
 【台词区之后】再逐行输出以下信息：
-摘要: 一句话概括两人聊了什么（40字以内）
+摘要: 一句话概括两人聊了什么（45字以内）
 好感变化: ${TONE_RANGE[tone].min}到${TONE_RANGE[tone].max}之间的整数（按本次对话实际气氛打分，负数表示关系变差）
-${agentA.name}印象: ${agentA.name}对${agentB.name}的最新看法（28字以内）
-${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（28字以内）
+${agentA.name}印象: ${agentA.name}对${agentB.name}的最新看法（30字以内）
+${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（30字以内）
 【可选补充行】只有确实发生时才追加在以上内容之后，没有就不输出；不要输出其他解释：
 约定: 发起人|对方|今天/明天|HH:MM|地点ID|活动
   - 只有前面的对话台词本身已经说定才可输出1行：台词里要出现“约/一起/帮/见面/明天/等你/说好/答应/来…”等约定语义，或明确谈到要做的事；活动必须与台词里说的事一致。台词没提就绝不输出约定，禁止凭空追加。
@@ -563,7 +604,7 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（28字以�
     '、'
   )}] 中选；时间限06:00-22:30，若约“今天”时间至少比现在（${timeStr}）晚30分钟，拿不准就约“明天”；活动不超过28字。今天=第${day}天，明天=第${day + 1}天。
 行动: 消息ID|居民名|行动内容
-  - 当对话里有人对下方给出的已知消息表现出具体打算/行动（如“打算去市集摆摊”“回头去看看”“要告诉邻居”“留意后续”等）时，应输出1条行动行（最多2行），不要省略；消息ID只能使用对话上下文里给出的ID；居民名是${agentA.name}或${agentB.name}；行动内容不超过30字。正文里不要念出消息ID。${
+  - 当对话里有人对下方给出的已知消息表现出具体打算/行动（如“打算去市集摆摊”“回头去看看”“要告诉邻居”“留意后续”等）时，应输出1条行动行（最多2行），不要省略；消息ID只能使用对话上下文里给出的ID；居民名是${agentA.name}或${agentB.name}；行动内容不超过32字。正文里不要念出消息ID。${
     gossip
       ? `\n  - 本次偶遇刚传开的消息被提及时，听者应给出一个具体打算，并尽量输出对应的行动行（消息ID用 ${gossip.message.id}）。`
       : ''
@@ -581,15 +622,25 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（28字以�
 【${agentB.name}】${agentB.role}（性别：${genderLabelZh(agentB.gender)}；${agentB.bio}）| 性格：${agentB.traits.join('、')} | 口癖：${agentB.speechStyle}
 当前动作：${agentB.currentActivity} | 状态：精力${Math.round(agentB.mood.energy)} 压力${Math.round(agentB.mood.stress)} 饱腹${Math.round(agentB.mood.satiety)} 心情${Math.round(agentB.mood.happiness)} | 缺点：${agentB.flaw} | 检索到的相关记忆：${memB}${knownSection}${gossipSection}${mustMention}${thinkSuffix}`;
 
-      // Non-gossip dialogues get one attempt. Gossip dialogues may retry once when
-      // the model ignores the mandatory rumour mention; if the retry still omits
-      // it, the rule template replaces the dialogue so the recorded spread chain
-      // and what the radio actually plays stay consistent.
-      const maxAttempts = gossip ? 2 : 1;
+      // Every encounter may be retried once: gossip must actually mention the
+      // rumour, and all dialogues must meet the relaxed length floor. Without
+      // the length check the 4B model often ignores the prompt and writes terse
+      // 20-char conflict lines. If a retry still misses the rumour for gossip we
+      // use the rule template (so the chain and radio stay consistent); otherwise
+      // we keep the longest valid LLM candidate instead of falling back to a
+      // shorter 4-line template.
+      const maxAttempts = 2;
+      let bestCandidate: DialogueResult | null = null;
+      let bestCandidateAvg = -1;
+      let lastIssue = '';
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const retryNote =
-          attempt > 0 && gossip
-            ? `\n\n【重试·必须修正】上一版台词完全没有提到「${gossip.message.title}」（消息ID: ${gossip.message.id}），不合格。请重写 6–8 句台词：${gossip.fromName} 必须亲口用自然的话提到这条消息（不必念标题，可用“听说/刚听讲/市集/银杏广场”等说法），${gossip.toName} 必须回应；即使基调是 clash 也要边争执边把消息说出来。保持 6–8 句严格交替、每句自然口吻，摘要、好感变化、印象与基调保持不变。${this.config.disableThinking ? '/no_think' : ''}`
+          attempt > 0
+            ? `\n\n【重试·必须修正】${lastIssue}请保持角色、关系、当前氛围和原来的事件/约定，重写 6–8 句严格交替的台词，每句 ${DIALOGUE_TURN_SOFT_MIN_CHARS}–${DIALOGUE_TURN_SOFT_MAX_CHARS} 字（最多 ${DIALOGUE_TURN_HARD_MAX_CHARS} 字，含标点），不要只靠标点或语气词凑字数：补充具体行为、原因、感受或追问。${
+                gossip
+                  ? `必须由${gossip.fromName}亲口自然提到「${gossip.message.title}」，并由${gossip.toName}回应。`
+                  : ''
+              }摘要、好感变化、印象和基调保持不变。${this.config.disableThinking ? '/no_think' : ''}`
             : '';
         const res = await fetch(`${this.config.baseUrl}/chat/completions`, {
           method: 'POST',
@@ -603,8 +654,8 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（28字以�
             temperature:
               attempt === 0 ? this.config.temperature : Math.min(this.config.temperature, 0.55),
             // A persisted old config can still carry the previous 560-token
-            // budget; the relaxed 6–8 line dialogue needs at least 900.
-            max_tokens: Math.max(this.config.maxTokens, 900),
+            // budget; the relaxed 6–8 line dialogue needs at least 1100.
+            max_tokens: Math.max(this.config.maxTokens, DIALOGUE_MIN_TOKEN_BUDGET),
             stream: false,
           }),
           signal: AbortSignal.timeout(28000),
@@ -621,18 +672,53 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（28字以�
         raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
         const parsed = this.parseDialogueOutput(raw, input);
-        if (!gossip || dialogueMentionsGossip(parsed.turns, gossip.message, gossip.fromId)) {
+        const mentionOk =
+          !gossip || dialogueMentionsGossip(parsed.turns, gossip.message, gossip.fromId);
+        const stats = measureDialogueLength(parsed.turns);
+        const lengthOk = isDialogueLengthAcceptable(parsed.turns);
+        if (parsed.source === 'llm' && mentionOk && stats.averageChars > bestCandidateAvg) {
+          bestCandidate = parsed;
+          bestCandidateAvg = stats.averageChars;
+        }
+        if (parsed.source === 'llm' && mentionOk && lengthOk) {
           this.lastLatencyMs = Date.now() - startedAt;
           this.lastError = null;
           return parsed;
         }
-        this.lastError = `对话未提及正在传播的消息「${gossip.message.title}」，${
-          attempt + 1 < maxAttempts ? '重试一次' : '改用规则模板兜底'
-        }`;
+        const issues: string[] = [];
+        if (!mentionOk) {
+          issues.push(
+            `上一版台词完全没有提到「${gossip!.message.title}」（消息ID: ${gossip!.message.id}），不合格`
+          );
+        }
+        if (!lengthOk) {
+          issues.push(
+            `上一版台词太短（平均 ${stats.averageChars.toFixed(1)} 字，最短 ${stats.minChars} 字），不合格`
+          );
+        }
+        if (issues.length === 0) issues.push('上一版输出无法组成合格对话');
+        lastIssue = `${issues.join('；')}。`;
+        if (!mentionOk) {
+          this.lastError = `对话未提及正在传播的消息「${gossip!.message.title}」，${
+            attempt + 1 < maxAttempts ? '重试一次' : '改用规则模板兜底'
+          }`;
+        } else if (!lengthOk) {
+          this.lastError = `对话台词过短（平均 ${stats.averageChars.toFixed(1)} 字），${
+            attempt + 1 < maxAttempts ? '重试一次' : '采用已生成的最长版本'
+          }`;
+        } else {
+          this.lastError = `对话输出无法解析，${
+            attempt + 1 < maxAttempts ? '重试一次' : '使用规则模板兜底'
+          }`;
+        }
       }
-      if (gossip) {
+      if (gossip && !bestCandidate) {
         this.lastLatencyMs = Date.now() - startedAt;
         return this.generateFallbackDialogue(input, { allowPromise: false });
+      }
+      if (bestCandidate) {
+        this.lastLatencyMs = Date.now() - startedAt;
+        return bestCandidate;
       }
       this.lastLatencyMs = Date.now() - startedAt;
       return this.generateFallbackDialogue(input);

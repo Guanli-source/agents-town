@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import {
+  DIALOGUE_AVG_MIN_CHARS,
+  isDialogueLengthAcceptable,
+  measureDialogueLength,
+} from '../src/sim/llmQueue.js';
 import { TownWorld } from '../src/sim/world.js';
 import { makeTempDir, removeTempDir, sleep, waitFor } from './helpers.js';
 
@@ -35,7 +40,8 @@ function dialogueReply(lineCount: 6 | 8): string {
   ].join('\n');
 }
 
-async function startFakeLlm(reply: string) {
+async function startFakeLlm(reply: string | string[]) {
+  const replies = Array.isArray(reply) ? reply : [reply];
   const requests: CapturedRequest[] = [];
   const server = http.createServer(async (req, res) => {
     let body = '';
@@ -64,7 +70,7 @@ async function startFakeLlm(reply: string) {
       let content = '好的。';
       if (system.includes('叙事与社交演化引擎')) {
         requests.push({ system, user, maxTokens });
-        content = reply;
+        content = replies[Math.min(requests.length - 1, replies.length - 1)];
       } else if (system.includes('每日日程规划器')) {
         content = 'not json at all';
       } else if (system.includes('内心独白')) {
@@ -91,10 +97,10 @@ function drive(world: TownWorld): void {
   (world as unknown as { step: () => void }).step();
 }
 
-async function runDialogueCase(lineCount: 6 | 8) {
+async function runDialogueCase(lineCount: 6 | 8, replies?: string[]) {
   const dir = makeTempDir('agents-town-dialogue-length-');
   const dbPath = path.join(dir, 'world.sqlite');
-  const fake = await startFakeLlm(dialogueReply(lineCount));
+  const fake = await startFakeLlm(replies ?? dialogueReply(lineCount));
   let world: TownWorld | null = null;
   try {
     world = new TownWorld(() => {}, { dbPath });
@@ -150,16 +156,16 @@ async function runDialogueCase(lineCount: 6 | 8) {
 test('dialogue length: 6-turn LLM reply is fully kept, played and uses the relaxed prompt/token budget', async () => {
   const { done, requests } = await runDialogueCase(6);
   assert.ok(requests.length >= 1);
-  assert.ok(requests[0].maxTokens >= 900, `max_tokens 应至少 900，实际 ${requests[0].maxTokens}`);
+  assert.ok(requests[0].maxTokens >= 1100, `max_tokens 应至少 1100，实际 ${requests[0].maxTokens}`);
   assert.ok(requests[0].system.includes('默认写 6 句'), 'Prompt 应要求默认 6 句');
-  assert.ok(requests[0].system.includes('25–55 字'), 'Prompt 应放宽单句字数到 25–55 字');
-  assert.ok(requests[0].system.includes('最多 60 字'), 'Prompt 应有 60 字硬上限');
+  assert.ok(requests[0].system.includes('30–65 字'), 'Prompt 应放宽单句字数到 30–65 字');
+  assert.ok(requests[0].system.includes('最多 75 字'), 'Prompt 应有 75 字硬上限');
   assert.equal(done.source, 'llm');
   assert.equal(done.turns.length, 6, '6 句不能被裁成 4 句');
   assert.equal(done.turns[0].speakerId, 'linxia');
   assert.equal(done.turns[1].speakerId, 'suqing');
   for (const t of done.turns) {
-    assert.ok(Array.from(t.text).length >= 25 && Array.from(t.text).length <= 60, '每句应在放宽后的长度范围内');
+    assert.ok(Array.from(t.text).length >= 30 && Array.from(t.text).length <= 75, '每句应在放宽后的长度范围内');
   }
 });
 
@@ -170,4 +176,37 @@ test('dialogue length: 8-turn LLM reply is accepted up to the 8-turn ceiling', a
   assert.equal(done.turns.length, 8, '8 句应完整保留并播放');
   assert.equal(done.turns[0].speakerId, 'linxia');
   assert.equal(done.turns[7].speakerId, 'suqing');
+});
+
+test('dialogue length: terse 20-ish conflict lines fail the floor and trigger one rewrite retry', async () => {
+  assert.equal(DIALOGUE_AVG_MIN_CHARS, 30);
+  const shortReply = [
+    '林夏: 你又把咖啡机弄得一团糟，我等下还要招呼客人呢。',
+    '苏晴: 我只是想借点热水洗画笔，你每次都这么不耐烦。',
+    '林夏: 你画画重要，我店里的事就不重要了吗？',
+    '苏晴: 那你也别用这种语气跟我说话，我听了很不舒服。',
+    '林夏: 好啊，那以后你别来我店里借热水了。',
+    '苏晴: 不来就不来，我自己想办法，也不用看你的脸色。',
+    '摘要: 两人为借热水和店里的事起了争执。',
+    '好感变化: -2',
+    '林夏印象: 苏晴总在忙的时候来添乱',
+    '苏晴印象: 林夏说话越来越不客气',
+  ].join('\n');
+  const shortStats = measureDialogueLength(
+    shortReply
+      .split('\n')
+      .filter((l) => /^(林夏|苏晴)[:：]/.test(l))
+      .map((l) => ({ text: l.replace(/^(林夏|苏晴)[:：]\s*/, '') }))
+  );
+  assert.ok(shortStats.averageChars < 30, `短样例平均应低于 30，实际 ${shortStats.averageChars}`);
+  assert.equal(isDialogueLengthAcceptable([{ text: '太短了。' }]), false);
+
+  const { done, requests } = await runDialogueCase(6, [shortReply, dialogueReply(6)]);
+  assert.ok(requests.length >= 2, '过短的第一版应触发一次重试');
+  assert.equal(requests[0].user.includes('重试·必须修正'), false);
+  assert.ok(requests[1].user.includes('重试·必须修正'), '第二次请求应带重试修正提示');
+  assert.ok(requests[1].user.includes('上一版台词太短'), '重试提示应说明台词过短');
+  assert.equal(done.source, 'llm', '重写成功后应保留 LLM 对话');
+  assert.equal(done.turns.length, 6);
+  assert.ok(measureDialogueLength(done.turns).averageChars >= 30, '最终对话应达到平均 30 字以上');
 });
