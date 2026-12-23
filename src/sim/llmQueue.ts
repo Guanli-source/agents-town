@@ -76,6 +76,26 @@ export interface PlanResult {
   items: DailyPlanItem[];
 }
 
+export interface VisitorReplyInput {
+  agent: AgentState;
+  visitorName: string;
+  visitorText: string;
+  affinity: number;
+  recentMemories: MemoryEntry[];
+  recentChatHistory: Array<{ sender: 'visitor' | 'agent'; text: string }>;
+  placeName: string;
+  timeStr: string;
+  weatherLabel: string;
+  giftItemName?: string;
+}
+
+export interface VisitorReplyResult {
+  source: 'llm' | 'fallback';
+  reply: string;
+  affinityDelta: number;
+  memorySummary: string;
+}
+
 export const TONE_RANGE: Record<DialogueTone, { min: number; max: number }> = {
   warm: { min: 1, max: 3 },
   neutral: { min: -1, max: 1 },
@@ -139,6 +159,67 @@ export function isDialogueLengthAcceptable(turns: Array<{ text: string }>): bool
   if (turns.length < DIALOGUE_TURNS_MIN) return false;
   const stats = measureDialogueLength(turns);
   return stats.minChars >= DIALOGUE_TURN_MIN_VALID_CHARS && stats.averageChars >= DIALOGUE_AVG_MIN_CHARS;
+}
+
+function normalizeForRepetition(text: string): string {
+  return String(text ?? '')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function longestCommonSubstringLen(a: string, b: string): number {
+  if (!a || !b) return 0;
+  let maxLen = 0;
+  const prev = new Int32Array(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = 0;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = prev[j];
+      if (a.charCodeAt(i - 1) === b.charCodeAt(j - 1)) {
+        prev[j] = diag + 1;
+        if (prev[j] > maxLen) maxLen = prev[j];
+      } else {
+        prev[j] = 0;
+      }
+      diag = temp;
+    }
+  }
+  return maxLen;
+}
+
+function bigramContainment(a: string, b: string): number {
+  if (a.length < 10 || b.length < 10) return 0;
+  const setA = new Set<string>();
+  const setB = new Set<string>();
+  for (let i = 0; i < a.length - 1; i++) setA.add(a.slice(i, i + 2));
+  for (let i = 0; i < b.length - 1; i++) setB.add(b.slice(i, i + 2));
+  const denom = Math.min(setA.size, setB.size);
+  if (denom === 0) return 0;
+  let overlap = 0;
+  for (const bg of setA) {
+    if (setB.has(bg)) overlap += 1;
+  }
+  return overlap / denom;
+}
+
+/**
+ * Detects 4B-model echo/repetition loops where a later turn copies a whole
+ * clause (>= 11 consecutive chars) or heavily overlaps (>= 45% bigrams) with an
+ * earlier turn.
+ */
+export function hasDialogueRepetition(turns: Array<{ text: string }>): boolean {
+  const norms = turns.map((t) => normalizeForRepetition(t.text));
+  for (let i = 1; i < norms.length; i++) {
+    const cur = norms[i];
+    if (cur.length < 10) continue;
+    for (let j = 0; j < i; j++) {
+      const prev = norms[j];
+      if (prev.length < 10) continue;
+      if (longestCommonSubstringLen(cur, prev) >= 11) return true;
+      if (bigramContainment(cur, prev) >= 0.45) return true;
+    }
+  }
+  return false;
 }
 
 export interface DialogueResult {
@@ -356,6 +437,20 @@ export class SerialLLMQueue {
           resolve(result);
         } catch {
           resolve({ source: 'fallback', summary: '', items: [] });
+        }
+      });
+      void this.drain();
+    });
+  }
+
+  public enqueueVisitorReply(input: VisitorReplyInput): Promise<VisitorReplyResult> {
+    return new Promise<VisitorReplyResult>((resolve) => {
+      this.queue.push(async () => {
+        try {
+          const result = await this.runVisitorReplyTask(input);
+          resolve(result);
+        } catch {
+          resolve(this.buildFallbackVisitorReply(input));
         }
       });
       void this.drain();
@@ -582,7 +677,7 @@ ${messageLines}
       const systemPrompt = `你是微缩虚拟小镇的叙事与社交演化引擎。请根据两位居民的人设、说话口癖、当前好感度关系以及向量检索出的相关记忆，生成一段自然生动、贴合关系的偶遇对话，并评估此次对话带来的好感度变化与彼此印象更新。
 ${gossipHardRule ? `${gossipHardRule}\n` : ''}【本次对话基调】${TONE_DIRECTIVE[tone]}
 基调成因：${toneReasons.join('；') || '双方状态平稳'}
-硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致；不要编造传闻；角色性别以【居民】信息为准，台词和称谓要符合各自性别。${gossip ? '若上方有【最高优先级·传闻一致】，必须履行：由传播者亲口在台词中提到该消息、听者回应；这一条优先于对话基调。' : ''}
+硬性要求：不得互相空洞夸奖；必须体现各自口癖与缺点；气氛必须与基调一致；不要编造传闻；角色性别以【居民】信息为准，台词和称谓要符合各自性别；严禁复读、照抄或拼接对方或自己前面说过的句子或半句，每句必须推进新内容并保持说话人自己的人称视角。${gossip ? '若上方有【最高优先级·传闻一致】，必须履行：由传播者亲口在台词中提到该消息、听者回应；这一条优先于对话基调。' : ''}
 【台词长度与节奏】默认写 6 句（${agentA.name}、${agentB.name} 各 3 句）；话题丰富时可写到 8 句（各 4 句）；轻松寒暄或激烈冲突可只写 4 句（各 2 句）。台词必须严格交替，${agentA.name} 先说。每句必须 ${DIALOGUE_TURN_SOFT_MIN_CHARS}–${DIALOGUE_TURN_SOFT_MAX_CHARS} 字、最多 ${DIALOGUE_TURN_HARD_MAX_CHARS} 字（含标点）；任何一句少于 ${DIALOGUE_TURN_SOFT_MIN_CHARS} 字都不合格。要像真人自然说出口，允许 1–2 个短句，但不要为了省字写成电报或半截话，也不要写成一段独白；不要带括号动作描写。写完后逐句自检字数，过短的句子要扩写完整；即使 clash/tense 的台词也要把不满说完整，不能只甩一句短骂。
 【台词区】先输出 4–8 行台词（默认 6 行，不要编号、不要 markdown），严格按 ${agentA.name}、${agentB.name}、${agentA.name}、${agentB.name}…交替：
 ${agentA.name}: 第一句台词
@@ -636,7 +731,7 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（30字以�
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const retryNote =
           attempt > 0
-            ? `\n\n【重试·必须修正】${lastIssue}请保持角色、关系、当前氛围和原来的事件/约定，重写 6–8 句严格交替的台词，每句 ${DIALOGUE_TURN_SOFT_MIN_CHARS}–${DIALOGUE_TURN_SOFT_MAX_CHARS} 字（最多 ${DIALOGUE_TURN_HARD_MAX_CHARS} 字，含标点），不要只靠标点或语气词凑字数：补充具体行为、原因、感受或追问。${
+            ? `\n\n【重试·必须修正】${lastIssue}请保持角色、关系、当前氛围和原来的事件/约定，重写 6–8 句严格交替的台词，每句 ${DIALOGUE_TURN_SOFT_MIN_CHARS}–${DIALOGUE_TURN_SOFT_MAX_CHARS} 字（最多 ${DIALOGUE_TURN_HARD_MAX_CHARS} 字，含标点），不要只靠标点或语气词凑字数，更不要复读或照抄前文原句：每句补充新的行为、原因、感受或追问，保持各自人称视角。${
                 gossip
                   ? `必须由${gossip.fromName}亲口自然提到「${gossip.message.title}」，并由${gossip.toName}回应。`
                   : ''
@@ -652,7 +747,11 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（30字以�
               { role: 'user', content: `${baseUserPrompt}${retryNote}` },
             ],
             temperature:
-              attempt === 0 ? this.config.temperature : Math.min(this.config.temperature, 0.55),
+              attempt === 0
+                ? this.config.temperature
+                : Math.max(0.65, Math.min(this.config.temperature, 0.78)),
+            frequency_penalty: 0.45,
+            presence_penalty: 0.3,
             // A persisted old config can still carry the previous 560-token
             // budget; the relaxed 6–8 line dialogue needs at least 1100.
             max_tokens: Math.max(this.config.maxTokens, DIALOGUE_MIN_TOKEN_BUDGET),
@@ -676,11 +775,12 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（30字以�
           !gossip || dialogueMentionsGossip(parsed.turns, gossip.message, gossip.fromId);
         const stats = measureDialogueLength(parsed.turns);
         const lengthOk = isDialogueLengthAcceptable(parsed.turns);
-        if (parsed.source === 'llm' && mentionOk && stats.averageChars > bestCandidateAvg) {
+        const repetitionOk = !hasDialogueRepetition(parsed.turns);
+        if (parsed.source === 'llm' && mentionOk && repetitionOk && stats.averageChars > bestCandidateAvg) {
           bestCandidate = parsed;
           bestCandidateAvg = stats.averageChars;
         }
-        if (parsed.source === 'llm' && mentionOk && lengthOk) {
+        if (parsed.source === 'llm' && mentionOk && lengthOk && repetitionOk) {
           this.lastLatencyMs = Date.now() - startedAt;
           this.lastError = null;
           return parsed;
@@ -691,6 +791,9 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（30字以�
             `上一版台词完全没有提到「${gossip!.message.title}」（消息ID: ${gossip!.message.id}），不合格`
           );
         }
+        if (!repetitionOk) {
+          issues.push('上一版台词出现复读或照抄前文原话，角色不能重复对方或自己刚说过的句子，不合格');
+        }
         if (!lengthOk) {
           issues.push(
             `上一版台词太短（平均 ${stats.averageChars.toFixed(1)} 字，最短 ${stats.minChars} 字），不合格`
@@ -700,6 +803,10 @@ ${agentB.name}印象: ${agentB.name}对${agentA.name}的最新看法（30字以�
         lastIssue = `${issues.join('；')}。`;
         if (!mentionOk) {
           this.lastError = `对话未提及正在传播的消息「${gossip!.message.title}」，${
+            attempt + 1 < maxAttempts ? '重试一次' : '改用规则模板兜底'
+          }`;
+        } else if (!repetitionOk) {
+          this.lastError = `对话检测到复读照抄，${
             attempt + 1 < maxAttempts ? '重试一次' : '改用规则模板兜底'
           }`;
         } else if (!lengthOk) {
@@ -930,6 +1037,103 @@ ${relLines}${thinkSuffix}`;
         ],
       };
     }
+  }
+
+  private async runVisitorReplyTask(input: VisitorReplyInput): Promise<VisitorReplyResult> {
+    if (!this.connected) {
+      return this.buildFallbackVisitorReply(input);
+    }
+
+    const { agent, visitorName, visitorText, affinity, recentMemories, recentChatHistory, placeName, timeStr, weatherLabel, giftItemName } = input;
+    const startedAt = Date.now();
+    try {
+      const memText = recentMemories
+        .slice(0, 4)
+        .map((m) => `- [${m.timeStr}] ${m.content}`)
+        .join('\n');
+      const histText = recentChatHistory
+        .slice(-4)
+        .map((h) => `${h.sender === 'visitor' ? visitorName : agent.name}：${h.text}`)
+        .join('\n');
+
+      const systemPrompt = `${this.config.disableThinking ? '/no_think\n' : ''}你是虚拟小镇里的居民「${agent.name}」（${genderLabelZh(agent.gender)}，${agent.role}）。
+性格：${agent.traits.join('、')}；说话风格：${agent.speechStyle}；缺点：${agent.flaw}；个人目标：${agent.goal?.title || '认真生活'}。
+请用自然口语化的中文直接回复来访者「${visitorName}」（1到2句，25-75字），不要加引号、不要写动作描写或旁白、不要以“${agent.name}:”开头。`;
+
+      const userPrompt = `现在是 ${timeStr}，地点在${placeName}，天气${weatherLabel}。你正在「${agent.currentActivity}」。
+你对访客「${visitorName}」的好感度是 ${affinity}/100。
+${giftItemName ? `【刚刚发生】${visitorName} 顺手送了你一份礼物「${giftItemName}」！请自然地表达感谢或回应。\n` : ''}${memText ? `你最近的记忆：\n${memText}\n` : ''}${histText ? `刚才的聊天：\n${histText}\n` : ''}${visitorName} 对你说：${visitorText}
+请直接输出你的回复：`;
+
+      const res = await fetch(`${this.config.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.config.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: Math.min(0.95, Math.max(0.55, this.config.temperature)),
+          max_tokens: 220,
+        }),
+        signal: AbortSignal.timeout(35000),
+      });
+
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const raw = (json.choices?.[0]?.message?.content ?? '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim()
+        .replace(/^["“「]+|["”」]+$/g, '')
+        .replace(new RegExp(`^${agent.name}\\s*[:：]\\s*`), '')
+        .replace(/\s+/g, ' ');
+
+      if (!raw || raw.length < 4) {
+        return this.buildFallbackVisitorReply(input);
+      }
+
+      this.lastLatencyMs = Date.now() - startedAt;
+      this.lastError = null;
+      const reply = truncateText(raw, 90);
+      const affinityDelta = giftItemName ? 6 : 2;
+      return {
+        source: 'llm',
+        reply,
+        affinityDelta,
+        memorySummary: giftItemName
+          ? `在${placeName}和访客${visitorName}聊起「${truncateText(visitorText, 18)}」，还收到了对方送的${giftItemName}，很开心。`
+          : `在${placeName}和访客${visitorName}聊了聊，对方提到「${truncateText(visitorText, 24)}」。`,
+      };
+    } catch (err) {
+      this.lastError = `访客对话回退：${err instanceof Error ? err.message : String(err)}`;
+      return this.buildFallbackVisitorReply(input);
+    }
+  }
+
+  private buildFallbackVisitorReply(input: VisitorReplyInput): VisitorReplyResult {
+    const { agent, visitorName, visitorText, placeName, weatherLabel, giftItemName } = input;
+    const shortTopic = truncateText(visitorText, 18);
+    let reply: string;
+    if (giftItemName) {
+      reply = `哇，谢谢你${visitorName}！这份「${giftItemName}」太合我心意了，你说的「${shortTopic}」我也记在心里啦。`;
+    } else if (/天气|下雨|下雪|冷|热/.test(visitorText)) {
+      reply = `是呀，今天${weatherLabel}，在${placeName}待着刚好舒服些。你刚来逛小镇，觉得这边氛围怎么样？`;
+    } else if (/咖啡|面包|吃|饿|喝/.test(visitorText)) {
+      reply = `说到吃的喝的，我刚刚还在琢磨这事呢！在${placeName}忙完手头这一阵，回头一起尝尝鲜吧。`;
+    } else {
+      reply = `${visitorName}你好呀！听你聊起「${shortTopic}」挺有意思的，我这会儿正好在${placeName}${agent.currentActivity}，有空常来搭话！`;
+    }
+    return {
+      source: 'fallback',
+      reply,
+      affinityDelta: giftItemName ? 6 : 2,
+      memorySummary: giftItemName
+        ? `在${placeName}和访客${visitorName}聊起「${shortTopic}」，还收到了对方送的${giftItemName}。`
+        : `在${placeName}和访客${visitorName}聊了聊，对方提到「${shortTopic}」。`,
+    };
   }
 
   private generateFallbackDialogue(

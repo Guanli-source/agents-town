@@ -1,6 +1,26 @@
+import {
+  ACCESSORY_OPTIONS,
+  DEFAULT_RESIDENT_APPEARANCES,
+  EYE_STYLES,
+  FALLBACK_APPEARANCE,
+  HAIR_COLORS,
+  HAIR_STYLES,
+  MAX_RESIDENTS,
+  normalizeAppearance,
+  OUTFIT_COLORS,
+  OUTFIT_STYLES,
+  PERSONA_INSPIRATIONS,
+  randomAppearance,
+  SCHEDULE_PRESETS,
+  SKIN_TONES,
+} from '../sim/appearance.js';
+import { ITEM_CATALOG, MAX_INVENTORY_SIZE } from '../sim/economy.js';
 import type {
+  AgentAppearance,
+  AgentGender,
   AgentState,
   ClientCommand,
+  DailyNewspaper,
   DailyPlan,
   DailyPlanItem,
   MessageKnownBy,
@@ -13,14 +33,19 @@ import type {
   TownMessage,
   TownMessageKind,
   TownMessageSource,
+  WeatherType,
   WorldSnapshot,
 } from '../sim/types.js';
+import { buildChibiSvgInner, drawChibiCanvas, renderChibiSvg } from './avatar.js';
 
 const TILE_SIZE = 34;
 
 interface VisualPos {
   x: number;
   y: number;
+  facing: -1 | 0 | 1;
+  walkPhase: number;
+  walkStrength: number;
 }
 
 type TabKey = 'agent' | 'plan' | 'rumors' | 'relations' | 'radio';
@@ -53,6 +78,8 @@ function sendCommand(cmd: ClientCommand): boolean {
   return false;
 }
 
+let pendingSelectNewResidentName: string | null = null;
+
 function connectWS(): void {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}`);
@@ -61,12 +88,21 @@ function connectWS(): void {
     const msg = JSON.parse(ev.data) as { type: string; data: WorldSnapshot };
     if (msg.type === 'snapshot') {
       snapshot = msg.data;
+      if (pendingSelectNewResidentName) {
+        const created = snapshot.agents.find((a) => a.name === pendingSelectNewResidentName);
+        if (created) {
+          selectedAgentId = created.id;
+          lastAgentPanelSig = '';
+          lastRelationsSig = '';
+          pendingSelectNewResidentName = null;
+        }
+      }
       if (!snapshot.agents.some((a) => a.id === selectedAgentId) && snapshot.agents[0]) {
         selectedAgentId = snapshot.agents[0].id;
       }
       for (const a of snapshot.agents) {
         if (!visualPositions.has(a.id)) {
-          visualPositions.set(a.id, { x: a.x, y: a.y });
+          visualPositions.set(a.id, { x: a.x, y: a.y, facing: 0, walkPhase: 0, walkStrength: 0 });
         }
       }
       renderHUD(snapshot);
@@ -92,8 +128,29 @@ function renderHUD(state: WorldSnapshot): void {
   (document.getElementById('dayText') as HTMLElement).textContent = `第 ${state.day} 天`;
   (document.getElementById('timeText') as HTMLElement).textContent = state.timeStr;
 
+  const btnWeather = document.getElementById('btnWeather') as HTMLButtonElement | null;
+  if (btnWeather && state.weather) {
+    btnWeather.textContent = `${state.weather.icon} ${state.weather.label}`;
+    btnWeather.title = `${state.weather.description}（点击可切换天气）`;
+  }
+
+  const btnOpenVisitor = document.getElementById('btnOpenVisitor') as HTMLButtonElement | null;
+  if (btnOpenVisitor && state.visitor) {
+    btnOpenVisitor.classList.toggle('active-visitor', state.visitor.active);
+    btnOpenVisitor.textContent = state.visitor.active
+      ? `🚶 ${state.visitor.name}`
+      : '🚶 访客';
+  }
+
+  if (!visitorModal.classList.contains('hidden')) {
+    renderVisitorModal(state);
+  }
+  if (!newsModal.classList.contains('hidden')) {
+    renderNewspaperModal(state);
+  }
+
   const btnPause = document.getElementById('btnPause') as HTMLButtonElement;
-  btnPause.textContent = state.paused ? '▶ 继续' : '⏸ 暂停';
+  btnPause.textContent = state.paused ? '▶' : '⏸';
   btnPause.classList.toggle('active', state.paused);
 
   document.querySelectorAll<HTMLButtonElement>('button[data-speed]').forEach((btn) => {
@@ -108,18 +165,18 @@ function renderHUD(state: WorldSnapshot): void {
 
   dot.className = `status-dot ${llm.connected ? 'connected' : 'fallback'}`;
   if (llm.connected) {
-    const embTag = llm.embeddingReady ? ' + 🧬向量' : '';
-    const lat = llm.lastLatencyMs ? ` · ${llm.lastLatencyMs}ms` : '';
-    label.textContent = `${llm.activeModel}${embTag}${lat}`;
+    const shortModel = (llm.activeModel || 'LLM').split('/').pop() || llm.activeModel;
+    label.textContent = shortModel;
   } else {
-    label.textContent = '规则降级预览 (点击连接本地模型)';
+    label.textContent = '预览模式';
   }
-  meta.textContent = `队列 ${llm.queueLength + (llm.busy ? 1 : 0)}`;
+  const qCount = llm.queueLength + (llm.busy ? 1 : 0);
+  meta.textContent = qCount > 0 ? `排队 ${qCount}` : '设置';
 
   const dbStats = document.getElementById('dbStatsText');
   if (dbStats && state.persistence) {
     const p = state.persistence;
-    dbStats.textContent = `记忆 ${p.totalMemories} (🧬${p.embeddedMemories} · 🌙${p.totalReflections}) · 对话 ${p.totalConversations}`;
+    dbStats.textContent = `记忆 ${p.totalMemories} · 反思 ${p.totalReflections} · 对话 ${p.totalConversations}`;
   }
 
   const diag = document.getElementById('llmDiagBox');
@@ -196,13 +253,27 @@ function genderLabel(gender: AgentState['gender'] | undefined): string {
   }
 }
 
+function resolveAgentAppearance(agent?: Pick<AgentState, 'id' | 'appearance'> | null): AgentAppearance {
+  if (!agent) return FALLBACK_APPEARANCE;
+  return normalizeAppearance(agent.appearance, DEFAULT_RESIDENT_APPEARANCES[agent.id] ?? FALLBACK_APPEARANCE);
+}
+
 function renderAgentStrip(state: WorldSnapshot): void {
+  const creatorBtn = document.getElementById('btnOpenCreator') as HTMLButtonElement | null;
+  if (creatorBtn) {
+    const atCap = state.agents.length >= MAX_RESIDENTS;
+    creatorBtn.classList.toggle('at-cap', atCap);
+    creatorBtn.textContent = atCap
+      ? `✨ 已满 (${state.agents.length}/${MAX_RESIDENTS})`
+      : `✨ 捏人`;
+  }
+
   const strip = document.getElementById('agentStrip')!;
   strip.innerHTML = state.agents
     .map(
       (a) => `
     <button class="agent-chip ${a.id === selectedAgentId ? 'selected' : ''}" data-agent-id="${escapeHtml(a.id)}">
-      <div class="chip-avatar" style="background:${escapeHtml(a.avatarColor || '#475569')}">${escapeHtml(a.emoji || '🧑')}</div>
+      <div class="chip-avatar chibi-avatar">${renderChibiSvg(resolveAgentAppearance(a), 30)}</div>
       <div class="chip-info">
         <span class="chip-name">${escapeHtml(a.name)}</span>
         <span class="chip-state">${statusLabel(a.status)}</span>
@@ -313,12 +384,12 @@ const MOOD_BAR_META: Array<{
   { key: 'happiness', icon: '😊', label: '心情', cls: 'happiness', hint: '受状态与对话影响' },
 ];
 
-/** 四条状态条：精力 / 饱腹 / 社交欲 / 心情；压力保留为小字数值。 */
+/** 四条状态条 + 紧凑压力徽章。 */
 function moodBarsHtml(agent: AgentState): string {
   const mood = readMood(agent);
   const rows = MOOD_BAR_META.map((meta) => {
     const val = Math.round(mood[meta.key]);
-    return `<div class="mood-row" title="${escapeHtml(meta.label)} ${val} / 100 · ${escapeHtml(meta.hint)}">
+    return `<div class="mood-row" title="${escapeHtml(meta.label)} ${val}/100">
       <span class="mood-name">${meta.icon} ${escapeHtml(meta.label)}</span>
       <span class="mood-track"><span class="mood-fill mood-${meta.cls}" style="width:${val}%"></span></span>
       <span class="mood-val">${val}</span>
@@ -326,9 +397,8 @@ function moodBarsHtml(agent: AgentState): string {
   }).join('');
   const stress = Math.round(mood.stress);
   const stressColor = stress >= 60 ? '#f87171' : stress >= 40 ? '#fbbf24' : '#94a3b8';
-  const stressHint = stress >= 60 ? '紧绷，容易烦躁' : stress >= 40 ? '有些紧张' : '还算松弛';
   return `<div class="mood-bars">${rows}</div>
-    <div class="stress-line">😣 压力 <strong style="color:${stressColor}">${stress}</strong><span class="stress-max"> / 100</span><span class="stress-hint">（${stressHint}）</span></div>`;
+    <div class="stress-line"><span>😣 压力</span><strong style="color:${stressColor}">${stress}</strong></div>`;
 }
 
 /** 分钟数 → HH:MM；1440 显示为 24:00。 */
@@ -449,6 +519,10 @@ function renderSelectedAgentPanel(state: WorldSnapshot): void {
     gender: agent.gender ?? 'unspecified',
     emoji: agent.emoji,
     avatarColor: agent.avatarColor,
+    appearance: agent.appearance,
+    coins: agent.coins ?? 0,
+    inventory: (agent.inventory ?? []).map((i) => `${i.id}:${i.name}`),
+    visitorActive: Boolean(state.visitor?.active),
     status: agent.status,
     act: agent.currentActivity,
     actEmoji: agent.activityEmoji,
@@ -556,70 +630,65 @@ function renderSelectedAgentPanel(state: WorldSnapshot): void {
         })
         .join('');
 
+  const nowPlanHint = planGenerating
+    ? '计划生成中…'
+    : curPlanItem
+    ? `${fmtMinute(curPlanItem.startMinute)}–${fmtMinute(curPlanItem.endMinute)} ${curPlanItem.emoji || ''} ${curPlanItem.activity}`
+    : nextPlanItem
+    ? `下一项 ${fmtMinute(nextPlanItem.startMinute)} ${nextPlanItem.activity}`
+    : '今日安排已结束';
+
   const container = document.getElementById('agentDetail')!;
   container.innerHTML = `
-    <div class="card">
+    <div class="card profile-card-clean">
       <div class="profile-head">
-        <div class="profile-avatar" style="background:${escapeHtml(agent.avatarColor || '#475569')}">${escapeHtml(agent.emoji)}</div>
+        <div class="profile-avatar chibi-avatar">${renderChibiSvg(resolveAgentAppearance(agent), 48)}</div>
         <div class="profile-title">
-          <h3>${escapeHtml(agent.name)} · <small style="font-weight:400;color:#94a3b8">${statusLabel(agent.status)}</small></h3>
-          <span>${escapeHtml(agent.role)}</span> <span class="gender-pill gender-${escapeHtml(agent.gender || 'unspecified')}">${escapeHtml(genderLabel(agent.gender))}</span>
+          <h3>${escapeHtml(agent.name)} <span class="gender-pill gender-${escapeHtml(agent.gender || 'unspecified')}">${escapeHtml(genderLabel(agent.gender))}</span></h3>
+          <span>${escapeHtml(agent.role)} · ${statusLabel(agent.status)}</span>
+        </div>
+        <div class="profile-head-actions">
+          <button type="button" id="btnChatWithAgent" class="visitor-chat-quick-btn" title="亲自搭话">💬 搭话</button>
+          <button type="button" id="btnEditAppearance" class="edit-appearance-btn" title="编辑形象">🎨 换装</button>
         </div>
       </div>
       <div class="traits-row">
         ${(agent.traits ?? []).map((t) => `<span class="trait-tag">${escapeHtml(t)}</span>`).join('')}
       </div>
       <p class="bio-text">${escapeHtml(agent.bio)}</p>
-      <div class="speech-style-line">🗣️ 口癖风格：${escapeHtml(agent.speechStyle)}</div>
-      <div class="status-line">
-        <div>📍 当前位置：<strong>${curPlace ? `${escapeHtml(curPlace.icon)} ${escapeHtml(curPlace.name)}` : '小镇街道'}</strong>
-          ${targetPlace && targetPlace.id !== curPlace?.id ? ` → 前往 <strong>${escapeHtml(targetPlace.name)}</strong>` : ''}
+      <div class="status-line compact-status">
+        <div>📍 <strong>${curPlace ? `${escapeHtml(curPlace.icon)} ${escapeHtml(curPlace.name)}` : '街道'}</strong>${targetPlace && targetPlace.id !== curPlace?.id ? ` → ${escapeHtml(targetPlace.name)}` : ''} · ${escapeHtml(agent.activityEmoji || '')} ${escapeHtml(agent.currentActivity)}</div>
+        <div>🎯 <strong>${goalTitle}</strong></div>
+        <div class="inline-plan-link">
+          <span>📅 ${escapeHtml(nowPlanHint)}${pendingMine > 0 ? ` · 🤝 ${pendingMine} 约定` : ''}</span>
+          <button type="button" class="mini-link-btn" data-goto-tab="plan">计划 →</button>
         </div>
-        <div>${escapeHtml(agent.activityEmoji || '✨')} 当前行动：<strong>${escapeHtml(agent.currentActivity)}</strong></div>
-        <div>⚠️ 缺点：${escapeHtml(agent.flaw)}</div>
       </div>
       <div class="mood-panel">
-        <div class="mood-panel-head"><span>🌡️ 身心状态</span><span class="mood-panel-hint">每 tick 平滑变化 · 0–100</span></div>
         ${moodBarsHtml(agent)}
       </div>
-    </div>
-
-    <div class="card goal-card">
-      <div class="section-title"><span>🎯 个人目标</span><span class="section-note">长期牵引 · 会写进今日计划</span></div>
-      ${
-        goal
-          ? `<div class="goal-title">${escapeHtml(goal.title || '未命名目标')}</div>
-             ${goal.detail ? `<div class="goal-detail">${escapeHtml(goal.detail)}</div>` : ''}`
-          : `<div class="empty-inline">尚未设定个人目标，居民会先按基础作息生活。</div>`
-      }
-    </div>
-
-    <div class="card plan-brief-card">
-      <div class="section-title">
-        <span>📅 今日计划 ${planOriginHtml(todayPlan, planGenerating)}</span>
-        <button type="button" class="mini-link-btn" data-goto-tab="plan">查看今日计划 →</button>
+      <div class="wallet-inline">
+        <div class="wallet-inline-head">
+          <span>🎒 随身物品</span>
+          <span class="wallet-coins">🪙 ${agent.coins ?? 0}</span>
+        </div>
+        ${
+          (agent.inventory ?? []).length > 0
+            ? `<div class="inventory-list">${(agent.inventory ?? [])
+                .map(
+                  (item) =>
+                    `<span class="inv-chip ${item.source === 'gift' ? 'gift' : ''}">${escapeHtml(item.emoji)} ${escapeHtml(item.name)}${item.fromName ? ` <em class="inv-from">${escapeHtml(item.fromName)}赠</em>` : ''}</span>`
+                )
+                .join('')}</div>`
+            : `<div class="empty-inline">暂无物品</div>`
+        }
       </div>
-      ${!planGenerating && todayPlan?.summary ? `<div class="plan-summary">📝 ${escapeHtml(todayPlan.summary)}</div>` : ''}
-      ${briefHtml}
-      <div class="plan-brief-foot">💡 今日计划由目标、约定与传闻生成；下方“每日作息表”为兜底的基础作息。</div>
-    </div>
-
-    <div class="card promises-card">
-      <div class="section-title">
-        <span>🤝 约定</span>
-        <span class="section-note">${pendingMine > 0 ? `${pendingMine} 条待赴约` : myPromises.length > 0 ? '今日已了结' : '暂无约定'}</span>
-      </div>
-      ${
-        myPromises.length > 0
-          ? `<div class="promise-list">${myPromises.map((p) => promiseRowHtml(state, p, today)).join('')}</div>`
-          : `<div class="empty-inline">🍃 暂无涉及 ${escapeHtml(agent.name)} 的待赴约定。</div>`
-      }
     </div>
 
     <div class="card">
       <div class="section-title">
-        <span>✨ 上帝干预 & 认知触发</span>
-        <button id="btnTriggerReflection" class="small-btn purple" title="立即汇总该角色今日记忆与人际关系，提炼高阶反思洞察">🌙 立即深度反思</button>
+        <span>⚡ 互动指引</span>
+        <button id="btnTriggerReflection" class="small-btn purple">🌙 反思</button>
       </div>
       <div class="god-row">
         <select id="cmdPlaceSelect">
@@ -630,7 +699,7 @@ function renderSelectedAgentPanel(state: WorldSnapshot): void {
             )
             .join('')}
         </select>
-        <input id="cmdActivityInput" type="text" placeholder="行动理由 (如: 去探讨游戏美术)" />
+        <input id="cmdActivityInput" type="text" placeholder="去做什么…" />
         <button id="btnDirectAgent" class="small-btn">派遣</button>
       </div>
       <div class="god-row" style="margin-bottom:0">
@@ -641,18 +710,17 @@ function renderSelectedAgentPanel(state: WorldSnapshot): void {
               const rel = state.relationships.find(
                 (r) => r.fromId === agent.id && r.toId === other.id
               );
-              return `<option value="${escapeHtml(other.id)}">与 ${escapeHtml(other.name)} (${rel ? `${escapeHtml(rel.relationLabel)} · 好感${Number(rel.affinity) || 0}` : escapeHtml(other.role)})</option>`;
+              return `<option value="${escapeHtml(other.id)}">${escapeHtml(other.name)} (${rel ? `好感 ${Number(rel.affinity) || 0}` : escapeHtml(other.role)})</option>`;
             })
             .join('')}
         </select>
-        <button id="btnTriggerChat" class="small-btn secondary">💬 立即发起对话</button>
+        <button id="btnTriggerChat" class="small-btn secondary">💬 发起对话</button>
       </div>
     </div>
 
     <div class="card">
       <div class="section-title">
-        <span>🧠 长期记忆与反思流 (近 ${agent.memories.length} 条)</span>
-        <span style="font-weight:400;font-size:11px">🧬 语义检索 + 每日22:20自动反思</span>
+        <span>🧠 记忆 (${agent.memories.length})</span>
       </div>
       <div class="memory-list">
         ${agent.memories
@@ -670,23 +738,15 @@ function renderSelectedAgentPanel(state: WorldSnapshot): void {
           .join('')}
       </div>
     </div>
-
-    <div class="card">
-      <div class="section-title"><span>🕰️ 每日作息表 <small>（基础作息）</small></span><span class="section-note">未规划时段的兜底安排</span></div>
-      <div class="schedule-list">
-        ${agent.schedule
-          .map((s) => {
-            const isCur = currentHour >= s.startHour && currentHour < s.endHour;
-            const pl = state.places.find((p) => p.id === s.placeId);
-            return `<div class="schedule-row ${isCur ? 'current' : ''}">
-              <span>${String(s.startHour).padStart(2, '0')}:00-${String(s.endHour).padStart(2, '0')}:00</span>
-              <span>${escapeHtml(s.emoji)} ${pl ? escapeHtml(pl.name) : ''} · ${escapeHtml((s.activity || '').slice(0, 13))}</span>
-            </div>`;
-          })
-          .join('')}
-      </div>
-    </div>
   `;
+
+  document.getElementById('btnEditAppearance')?.addEventListener('click', () => {
+    openEditAppearanceModal(agent);
+  });
+
+  document.getElementById('btnChatWithAgent')?.addEventListener('click', () => {
+    openVisitorChatForAgent(agent.id);
+  });
 
   document.getElementById('btnDirectAgent')?.addEventListener('click', () => {
     const placeId = (document.getElementById('cmdPlaceSelect') as HTMLSelectElement).value;
@@ -739,6 +799,7 @@ function renderRelationsPanel(state: WorldSnapshot): void {
 
   const sig = JSON.stringify({
     selected: agent.id,
+    agents: state.agents.map((a) => [a.id, a.name, a.appearance]),
     rels: relsFromSelected.map((r) => `${r.toId}:${r.affinity}:${r.interactionCount}:${r.impression}`),
   });
   if (sig === lastRelationsSig) return;
@@ -798,11 +859,16 @@ function renderRelationsPanel(state: WorldSnapshot): void {
   const nodeCircles = nodeCoords
     .map((n) => {
       const isSel = n.agent.id === agent.id;
+      const app = resolveAgentAppearance(n.agent);
+      const clipId = `rel-clip-${n.agent.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
       return `
       <g class="graph-node" data-node-id="${n.agent.id}" style="cursor:pointer">
+        <defs><clipPath id="${clipId}"><circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="17.5" /></clipPath></defs>
         ${isSel ? `<circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="23" fill="none" stroke="#38bdf8" stroke-width="2.5" />` : ''}
-        <circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="18" fill="${n.agent.avatarColor}" stroke="#fff" stroke-width="1.8" />
-        <text x="${n.x.toFixed(1)}" y="${(n.y + 4).toFixed(1)}" text-anchor="middle" font-size="14">${n.agent.emoji}</text>
+        <circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="18" fill="${app.outfitColor}33" stroke="#fff" stroke-width="1.8" />
+        <g clip-path="url(#${clipId})" transform="translate(${(n.x - 18).toFixed(1)}, ${(n.y - 17).toFixed(1)}) scale(0.36)">
+          ${buildChibiSvgInner(app)}
+        </g>
         <text x="${n.x.toFixed(1)}" y="${(n.y + 31).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="600">${escapeHtml(n.agent.name)}</text>
       </g>`;
     })
@@ -826,7 +892,7 @@ function renderRelationsPanel(state: WorldSnapshot): void {
       <div class="rel-card">
         <div class="rel-top">
           <div class="rel-person">
-            <span class="chip-avatar" style="width:22px;height:22px;font-size:12px;background:${partner?.avatarColor || '#475569'}">${partner?.emoji || '👤'}</span>
+            <span class="chip-avatar chibi-avatar" style="width:24px;height:24px">${renderChibiSvg(resolveAgentAppearance(partner), 24)}</span>
             <span>${escapeHtml(rel.toName)}</span>
             <span class="rel-label-tag">${escapeHtml(rel.relationLabel)}</span>
           </div>
@@ -854,10 +920,6 @@ function renderRelationsPanel(state: WorldSnapshot): void {
   const view = document.getElementById('relationsView')!;
   view.innerHTML = `
     <div class="graph-box">
-      <div style="width:100%;display:flex;justify-content:space-between;font-size:11.5px;color:#94a3b8;padding:2px 6px">
-        <span>当前聚焦：<strong style="color:#f8fafc">${escapeHtml(agent.name)}</strong> 的人际网</span>
-        <span>点击节点可切换居民</span>
-      </div>
       <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
         ${edgeLines.join('')}
         ${nodeCircles}
@@ -978,13 +1040,6 @@ function planItemHtml(
 ): string {
   const place = state.places.find((p) => p.id === item.placeId);
   const isPast = !isCurrent && (Number(item.endMinute) || 0) <= minuteNow;
-  const refs: string[] = [];
-  if (item.promiseId) {
-    refs.push(`<span class="plan-ref">🤝 约定 #${escapeHtml(String(item.promiseId))}</span>`);
-  }
-  if (item.messageId) {
-    refs.push(`<span class="plan-ref">📣 消息 #${escapeHtml(String(item.messageId))}</span>`);
-  }
   return `<div class="plan-item ${isCurrent ? 'current' : isPast ? 'past' : 'upcoming'}">
     <div class="plan-item-time"><span>${fmtMinute(item.startMinute)}</span><i>–</i><span>${fmtMinute(item.endMinute)}</span></div>
     <div class="plan-item-body">
@@ -994,7 +1049,6 @@ function planItemHtml(
         ${planSourceHtml(item.source)}
       </div>
       <div class="plan-item-place">${place ? `${escapeHtml(place.icon)} ${escapeHtml(place.name)}` : '📍 小镇某处'}</div>
-      <div class="plan-item-reason"><span class="reason-icon">💭</span> ${escapeHtml(item.reason || '按今日计划行动')}${refs.length ? ' ' + refs.join(' ') : ''}</div>
     </div>
   </div>`;
 }
@@ -1002,22 +1056,21 @@ function planItemHtml(
 function planAgentCardHtml(state: WorldSnapshot, view: PlanAgentView): string {
   const { agent, plan, generating, items, current, next } = view;
   const goal = agent.goal;
-  const goalTitle = goal?.title ? escapeHtml(goal.title) : '尚未设定个人目标';
-  const goalDetail = goal?.detail ? escapeHtml(goal.detail) : '';
+  const goalTitle = goal?.title ? escapeHtml(goal.title) : '自由安排';
   const origin = generating
     ? `<span class="plan-origin generating">⏳ 生成中</span>`
     : planOriginHtml(plan, false);
   const head = `<div class="plan-agent-head">
     <div class="plan-agent-id">
-      <div class="plan-avatar" style="background:${escapeHtml(agent.avatarColor || '#475569')}">${escapeHtml(agent.emoji || '🧑')}</div>
+      <div class="plan-avatar chibi-avatar">${renderChibiSvg(resolveAgentAppearance(agent), 34)}</div>
       <div class="plan-agent-title">
         <div class="plan-agent-name"><strong>${escapeHtml(agent.name)}</strong><span>${escapeHtml(agent.role)}</span></div>
-        <div class="plan-agent-goal"${goalDetail ? ` title="${goalDetail}"` : ''}>🎯 ${goalTitle}</div>
+        <div class="plan-agent-goal">🎯 ${goalTitle}</div>
       </div>
     </div>
     <div class="plan-agent-right">
       ${origin}
-      <button type="button" class="mini-link-btn" data-open-agent="${escapeHtml(agent.id)}" title="查看 ${escapeHtml(agent.name)} 的档案">档案 →</button>
+      <button type="button" class="mini-link-btn" data-open-agent="${escapeHtml(agent.id)}">档案 →</button>
     </div>
   </div>`;
 
@@ -1026,10 +1079,7 @@ function planAgentCardHtml(state: WorldSnapshot, view: PlanAgentView): string {
       ${head}
       <div class="plan-generating">
         <span class="spinner" aria-hidden="true"></span>
-        <div>
-          <strong>今日计划生成中…</strong>
-          <span>正在结合「${goalTitle}」、今日约定与已知传闻安排一天，稍候会自动刷新。</span>
-        </div>
+        <div><strong>今日计划生成中…</strong></div>
       </div>
     </div>`;
   }
@@ -1208,9 +1258,7 @@ function rumorPersonHtml(
 ): string {
   const a = agentId ? state.agents.find((x) => x.id === agentId) : undefined;
   const name = a?.name || fallbackName || '一位居民';
-  const emoji = a?.emoji || '👤';
-  const color = a?.avatarColor || '#475569';
-  return `<span class="person-chip ${extraCls}"><span class="mini-avatar" style="background:${escapeHtml(color)}">${escapeHtml(emoji)}</span><span class="person-name">${escapeHtml(name)}</span></span>`;
+  return `<span class="person-chip ${extraCls}"><span class="mini-avatar chibi-avatar">${renderChibiSvg(resolveAgentAppearance(a), 18)}</span><span class="person-name">${escapeHtml(name)}</span></span>`;
 }
 
 function sortKnownBy(list: MessageKnownBy[]): MessageKnownBy[] {
@@ -1505,20 +1553,17 @@ function renderRumorsPanel(state: WorldSnapshot): void {
 
   const toolbar = `<div class="rumor-toolbar">
     <div class="rumor-toolbar-main">
-      <div class="rumor-toolbar-title">📡 传闻链 <span class="rumor-total">共 ${messages.length} 条</span></div>
-      <div class="rumor-toolbar-sub">🟢 传播中 ${activeCount} · ⚪ 已冷却 ${coldCount} · 一颗石子能荡开几圈涟漪？</div>
+      <div class="rumor-toolbar-title">📡 传闻 <span class="rumor-total">${activeCount} 传播中 · ${coldCount} 已冷却</span></div>
     </div>
-    <button type="button" class="small-btn inject-cta" data-open-inject>📣 投石问路</button>
+    <button type="button" class="small-btn inject-cta" data-open-inject>📣 投石</button>
   </div>`;
 
   if (messages.length === 0) {
     view.innerHTML = `${toolbar}
       <div class="card rumors-empty">
         <div class="empty-emoji" aria-hidden="true">🪨</div>
-        <div class="empty-title">小镇的湖面还很平静</div>
-        <div class="empty-desc">还没有消息在居民之间流传。<br/>投一颗石子试试：一场秋季市集、一则流言，或一场突发停电。</div>
-        <button type="button" class="primary-btn inject-cta" data-open-inject>📣 投出第一颗石子</button>
-        <div class="empty-hint">投出后会自动回到这里，实时看到“一传十”的传播链。</div>
+        <div class="empty-title">暂无传闻</div>
+        <button type="button" class="primary-btn inject-cta" data-open-inject>📣 投出一颗石子</button>
       </div>`;
     return;
   }
@@ -1605,9 +1650,33 @@ function drawWorld(): void {
   }
 
   for (const a of state.agents) {
-    const prev = visualPositions.get(a.id) ?? { x: a.x, y: a.y };
-    prev.x += (a.x - prev.x) * 0.22;
-    prev.y += (a.y - prev.y) * 0.22;
+    const prev = visualPositions.get(a.id) ?? {
+      x: a.x,
+      y: a.y,
+      facing: 0 as const,
+      walkPhase: 0,
+      walkStrength: 0,
+    };
+    const dx = a.x - prev.x;
+    const dy = a.y - prev.y;
+    const stepX = dx * 0.18;
+    const stepY = dy * 0.18;
+    const stepDist = Math.hypot(stepX, stepY);
+
+    if (Math.abs(dx) > 0.02) {
+      prev.facing = dx > 0 ? 1 : -1;
+    }
+
+    const actuallyMoving = stepDist > 0.004;
+    if (actuallyMoving) {
+      // Slow, natural step cadence driven by distance moved (capped so 8x doesn't buzz)
+      prev.walkPhase = (prev.walkPhase + Math.min(0.095, 0.035 + stepDist * 2.4)) % (Math.PI * 2);
+      prev.walkStrength = Math.min(1, prev.walkStrength + 0.12);
+    } else {
+      prev.walkStrength = Math.max(0, prev.walkStrength - 0.14);
+    }
+    prev.x += stepX;
+    prev.y += stepY;
     visualPositions.set(a.id, prev);
   }
 
@@ -1638,11 +1707,48 @@ function drawWorld(): void {
   if (period.nightAlpha > 0) {
     ctx.fillStyle = period.tint;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (period.nightAlpha >= 0.12) {
+      drawNightAtmosphere(state, period.nightAlpha);
+    }
   }
+
+  const isRaining = state.weather?.type === 'rainy';
 
   for (const a of state.agents) {
     const pos = visualPositions.get(a.id)!;
-    drawAgent(a, pos, a.id === selectedAgentId);
+    const isOutdoors = !a.currentPlaceId || a.currentPlaceId === 'park';
+    drawAgent(a, pos, a.id === selectedAgentId, isRaining && isOutdoors && a.status !== 'resting');
+  }
+
+  // Player visitor sprite
+  if (state.visitor?.active) {
+    const v = state.visitor;
+    if (!visitorVisualPos) {
+      visitorVisualPos = { x: v.x, y: v.y, facing: 0, walkPhase: 0, walkStrength: 0 };
+    }
+    const dx = v.x - visitorVisualPos.x;
+    const dy = v.y - visitorVisualPos.y;
+    const stepX = dx * 0.22;
+    const stepY = dy * 0.22;
+    const stepDist = Math.hypot(stepX, stepY);
+    if (Math.abs(dx) > 0.02) visitorVisualPos.facing = dx > 0 ? 1 : -1;
+    if (stepDist > 0.004) {
+      visitorVisualPos.walkPhase = (visitorVisualPos.walkPhase + Math.min(0.095, 0.035 + stepDist * 2.4)) % (Math.PI * 2);
+      visitorVisualPos.walkStrength = Math.min(1, visitorVisualPos.walkStrength + 0.14);
+    } else {
+      visitorVisualPos.walkStrength = Math.max(0, visitorVisualPos.walkStrength - 0.16);
+    }
+    visitorVisualPos.x += stepX;
+    visitorVisualPos.y += stepY;
+
+    const vOutdoors = !v.currentPlaceId || v.currentPlaceId === 'park';
+    drawVisitorSprite(v, visitorVisualPos, isRaining && vOutdoors);
+  } else {
+    visitorVisualPos = null;
+  }
+
+  if (state.weather && state.weather.type !== 'sunny') {
+    drawWeatherParticles(state.weather.type);
   }
 
   for (const a of state.agents) {
@@ -1657,6 +1763,208 @@ function drawWorld(): void {
       );
     }
   }
+  if (state.visitor?.active && state.visitor.bubbleText && visitorVisualPos) {
+    drawSpeechBubble(
+      visitorVisualPos.x,
+      visitorVisualPos.y,
+      `⭐ ${state.visitor.name}`,
+      state.visitor.bubbleText,
+      '#38bdf8'
+    );
+  }
+}
+
+interface WeatherParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  phase: number;
+}
+
+let visitorVisualPos: VisualPos | null = null;
+const weatherParticles: WeatherParticle[] = Array.from({ length: 58 }, () => ({
+  x: Math.random() * 952,
+  y: Math.random() * 612,
+  vx: 0.6 + Math.random() * 1.1,
+  vy: 1.5 + Math.random() * 3.5,
+  size: 2 + Math.random() * 3,
+  phase: Math.random() * Math.PI * 2,
+}));
+
+function drawNightAtmosphere(state: WorldSnapshot, alpha: number): void {
+  const glowIntensity = Math.min(1, alpha * 2.4);
+  ctx.save();
+  // Warm building interior & window lights
+  for (const place of state.places) {
+    if (place.id === 'park') continue;
+    const { x, y, w, h } = place.bounds;
+    const cx = (x + w / 2) * TILE_SIZE;
+    const cy = (y + h / 2) * TILE_SIZE;
+    const grad = ctx.createRadialGradient(cx, cy, 8, cx, cy, Math.max(w, h) * TILE_SIZE * 0.55);
+    grad.addColorStop(0, `rgba(253, 224, 71, ${(0.22 * glowIntensity).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(253, 224, 71, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect((x - 1) * TILE_SIZE, (y - 1) * TILE_SIZE, (w + 2) * TILE_SIZE, (h + 2) * TILE_SIZE);
+
+    // Glowing warm window panes on the bottom wall
+    const wallY = (y + h - 1) * TILE_SIZE + 10;
+    ctx.fillStyle = `rgba(254, 240, 138, ${(0.72 * glowIntensity).toFixed(3)})`;
+    for (let wx = x + 1; wx < x + w - 1; wx++) {
+      if (place.door && place.door.x === wx && place.door.y === y + h - 1) continue;
+      ctx.fillRect(wx * TILE_SIZE + 10, wallY, 14, 9);
+    }
+  }
+
+  // Street lamp glow pools at key avenue intersections
+  const lamps = [
+    [8.5, 6.5],
+    [18.5, 6.5],
+    [8.5, 11.5],
+    [18.5, 11.5],
+    [13.5, 8.5],
+  ];
+  for (const [lx, ly] of lamps) {
+    const px = lx * TILE_SIZE;
+    const py = ly * TILE_SIZE;
+    const grad = ctx.createRadialGradient(px, py, 2, px, py, 46);
+    grad.addColorStop(0, `rgba(251, 191, 36, ${(0.42 * glowIntensity).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(px, py, 46, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawWeatherParticles(type: WeatherType): void {
+  ctx.save();
+  if (type === 'rainy') {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.14)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = 'rgba(147, 197, 253, 0.55)';
+    ctx.lineWidth = 1.3;
+    for (const p of weatherParticles) {
+      p.x -= p.vx * 1.4;
+      p.y += p.vy * 2.2;
+      if (p.y > canvas.height) {
+        p.y = -10;
+        p.x = Math.random() * canvas.width;
+      }
+      if (p.x < 0) p.x = canvas.width;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x - 4, p.y + 11);
+      ctx.stroke();
+    }
+  } else if (type === 'breezy') {
+    for (const p of weatherParticles) {
+      p.phase += 0.04;
+      p.x += p.vx * 0.9 + Math.sin(p.phase) * 0.4;
+      p.y += p.vy * 0.35;
+      if (p.x > canvas.width + 8) p.x = -8;
+      if (p.y > canvas.height + 8) {
+        p.y = -8;
+        p.x = Math.random() * canvas.width;
+      }
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.phase);
+      ctx.fillStyle = p.size > 3.5 ? 'rgba(245, 158, 11, 0.78)' : 'rgba(234, 88, 12, 0.7)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, p.size + 1.5, p.size * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  } else if (type === 'snowy') {
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.1)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
+    for (const p of weatherParticles) {
+      p.phase += 0.03;
+      p.x += Math.sin(p.phase) * 0.45;
+      p.y += p.vy * 0.35;
+      if (p.y > canvas.height + 6) {
+        p.y = -6;
+        p.x = Math.random() * canvas.width;
+      }
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, Math.max(1.4, p.size * 0.65), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawUmbrella(cx: number, cy: number, color: string): void {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy - 12, 13, Math.PI, 0, false);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 25);
+  ctx.lineTo(cx, cy - 27);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawVisitorSprite(
+  visitor: WorldSnapshot['visitor'],
+  pos: VisualPos,
+  carryUmbrella: boolean
+): void {
+  const cx = (pos.x + 0.5) * TILE_SIZE;
+  const baseCy = (pos.y + 0.5) * TILE_SIZE;
+  const lift = -((1 - Math.cos(pos.walkPhase * 2)) * 0.55) * pos.walkStrength;
+  const tilt = Math.sin(pos.walkPhase) * 0.055 * pos.walkStrength;
+  const cy = baseCy + lift;
+
+  ctx.save();
+  // Golden dashed player ring
+  ctx.beginPath();
+  ctx.arc(cx, baseCy, 19, 0, Math.PI * 2);
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 2.2;
+  ctx.setLineDash([4, 3]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Shadow
+  ctx.beginPath();
+  ctx.ellipse(cx, baseCy + 12, 10, 3.6, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.36)';
+  ctx.fill();
+
+  ctx.save();
+  ctx.translate(cx, cy - 1);
+  if (Math.abs(tilt) > 0.001) ctx.rotate(tilt);
+  drawChibiCanvas(ctx, 0, 0, 31, visitor.appearance, { facing: pos.facing });
+  ctx.restore();
+
+  if (carryUmbrella) {
+    drawUmbrella(cx, cy, '#38bdf8');
+  }
+
+  // Name plate
+  const label = `⭐ ${visitor.name}`;
+  ctx.font = '700 11px "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const nameW = ctx.measureText(label).width + 10;
+  const labelY = baseCy + 15;
+  ctx.fillStyle = 'rgba(14, 116, 144, 0.92)';
+  roundRect(ctx, cx - nameW / 2, labelY, nameW, 15, 4);
+  ctx.fill();
+  ctx.fillStyle = '#fef08a';
+  ctx.fillText(label, cx, labelY + 7.5);
+  ctx.restore();
 }
 
 function drawPlaceOverlay(place: Place): void {
@@ -1698,62 +2006,97 @@ function drawPlaceOverlay(place: Place): void {
   ctx.restore();
 }
 
-function drawAgent(agent: AgentState, pos: VisualPos, isSelected: boolean): void {
+function drawAgent(
+  agent: AgentState,
+  pos: VisualPos,
+  isSelected: boolean,
+  carryUmbrella = false
+): void {
   const cx = (pos.x + 0.5) * TILE_SIZE;
-  const cy = (pos.y + 0.5) * TILE_SIZE;
-  const radius = 12;
+  const baseCy = (pos.y + 0.5) * TILE_SIZE;
+  // Gentle, natural stroll: tiny cushioned lift + subtle left-right sway
+  const lift = -((1 - Math.cos(pos.walkPhase * 2)) * 0.55) * pos.walkStrength;
+  const tilt = Math.sin(pos.walkPhase) * 0.055 * pos.walkStrength;
+  const cy = baseCy + lift;
+  const radius = 14;
 
   ctx.save();
 
   if (agent.status === 'reflecting') {
     ctx.beginPath();
-    ctx.arc(cx, cy, radius + 6, 0, Math.PI * 2);
+    ctx.arc(cx, baseCy, radius + 5, 0, Math.PI * 2);
     ctx.strokeStyle = '#c084fc';
-    ctx.lineWidth = 2.8;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+  } else if (agent.status === 'conversing') {
+    ctx.beginPath();
+    ctx.arc(cx, baseCy, radius + 4, 0, Math.PI * 2);
+    ctx.strokeStyle = '#4ade80';
+    ctx.lineWidth = 2.2;
     ctx.stroke();
   } else if (isSelected) {
     ctx.beginPath();
-    ctx.arc(cx, cy, radius + 5, 0, Math.PI * 2);
+    ctx.arc(cx, baseCy, radius + 4.5, 0, Math.PI * 2);
     ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 2.4;
     ctx.stroke();
   }
 
+  // Ground shadow (stays anchored smoothly on the tile)
   ctx.beginPath();
-  ctx.ellipse(cx, cy + radius - 1, radius * 0.85, 4, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.ellipse(cx, baseCy + 12, 10, 3.6, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.36)';
   ctx.fill();
 
-  ctx.beginPath();
-  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-  ctx.fillStyle = agent.avatarColor;
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle =
-    agent.status === 'conversing'
-      ? '#4ade80'
-      : agent.status === 'reflecting'
-      ? '#c084fc'
-      : '#ffffff';
-  ctx.stroke();
+  // Parametric chibi sprite with subtle stroll sway
+  ctx.save();
+  ctx.translate(cx, cy - 1);
+  if (Math.abs(tilt) > 0.001) ctx.rotate(tilt);
+  drawChibiCanvas(ctx, 0, 0, 30, resolveAgentAppearance(agent), {
+    facing: pos.facing,
+    sleeping: agent.status === 'resting',
+  });
+  ctx.restore();
 
-  ctx.font = '13px sans-serif';
+  if (carryUmbrella) {
+    drawUmbrella(cx, cy, agent.avatarColor || '#38bdf8');
+  }
+
+  // Compact activity emoji badge at top-right
+  const badgeEmoji = agent.status === 'reflecting' ? '🌙' : agent.activityEmoji || agent.emoji;
+  if (badgeEmoji) {
+    const bx = cx + 11;
+    const by = cy - 11;
+    ctx.beginPath();
+    ctx.arc(bx, by, 7.2, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.fill();
+    ctx.strokeStyle =
+      agent.status === 'conversing'
+        ? '#4ade80'
+        : agent.status === 'reflecting'
+        ? '#c084fc'
+        : 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.font = '9px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(badgeEmoji, bx, by + 0.5);
+  }
+
+  // Name plate
+  ctx.font = '600 11px "Microsoft YaHei", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(
-    agent.status === 'reflecting' ? '🌙' : agent.activityEmoji || agent.emoji,
-    cx,
-    cy + 0.5
-  );
-
-  ctx.font = '600 11px "Microsoft YaHei", sans-serif';
   const nameW = ctx.measureText(agent.name).width + 8;
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
-  roundRect(ctx, cx - nameW / 2, cy + radius + 2, nameW, 15, 4);
+  const labelY = (pos.y + 0.5) * TILE_SIZE + 15;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+  roundRect(ctx, cx - nameW / 2, labelY, nameW, 14, 4);
   ctx.fill();
 
   ctx.fillStyle = '#f8fafc';
-  ctx.fillText(agent.name, cx, cy + radius + 9.5);
+  ctx.fillText(agent.name, cx, labelY + 7.5);
 
   ctx.restore();
 }
@@ -1850,6 +2193,22 @@ canvas.addEventListener('click', (ev) => {
     if (Math.hypot(mx - cx, my - cy) <= 18) {
       selectAgent(a.id);
       return;
+    }
+  }
+
+  // Click on visitor opens visitor hub; click on empty walkable tile moves visitor there
+  if (snapshot.visitor?.active) {
+    const vPos = visitorVisualPos ?? { x: snapshot.visitor.x, y: snapshot.visitor.y };
+    const vcx = (vPos.x + 0.5) * TILE_SIZE;
+    const vcy = (vPos.y + 0.5) * TILE_SIZE;
+    if (Math.hypot(mx - vcx, my - vcy) <= 18) {
+      openVisitorModal();
+      return;
+    }
+    const gx = Math.floor(mx / TILE_SIZE);
+    const gy = Math.floor(my / TILE_SIZE);
+    if (gx >= 0 && gx < snapshot.mapWidth && gy >= 0 && gy < snapshot.mapHeight) {
+      sendCommand({ type: 'move_visitor', x: gx, y: gy });
     }
   }
 });
@@ -2246,13 +2605,719 @@ injectForm.addEventListener('submit', (ev) => {
   clearInjectError();
 });
 
-document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Escape') return;
-  if (!injectModal.classList.contains('hidden')) {
-    closeInjectModal();
+// ==================== 捏人 / 编辑形象弹窗 ====================
+
+const charModal = document.getElementById('characterModal') as HTMLDivElement;
+const charModalCard = document.getElementById('charModalCard') as HTMLDivElement;
+const charModalTitle = document.getElementById('charModalTitle') as HTMLHeadingElement;
+const charModalSub = document.getElementById('charModalSub') as HTMLDivElement;
+const charForm = document.getElementById('charForm') as HTMLFormElement;
+const charPreviewCanvas = document.getElementById('charPreviewCanvas') as HTMLCanvasElement;
+const charPreviewCtx = charPreviewCanvas.getContext('2d')!;
+const charCapHint = document.getElementById('charCapHint') as HTMLSpanElement;
+const charFootHint = document.getElementById('charFootHint') as HTMLSpanElement;
+const charSubmitBtn = document.getElementById('btnSubmitChar') as HTMLButtonElement;
+const charErrorBox = document.getElementById('charError') as HTMLDivElement;
+
+const charNameInput = document.getElementById('charName') as HTMLInputElement;
+const charGenderSelect = document.getElementById('charGender') as HTMLSelectElement;
+const charRoleInput = document.getElementById('charRole') as HTMLInputElement;
+const charHomeSelect = document.getElementById('charHome') as HTMLSelectElement;
+const charSchedulePresetSelect = document.getElementById('charSchedulePreset') as HTMLSelectElement;
+const charScheduleHint = document.getElementById('charScheduleHint') as HTMLElement;
+const charGoalTitleInput = document.getElementById('charGoalTitle') as HTMLInputElement;
+const charTraitsInput = document.getElementById('charTraits') as HTMLInputElement;
+const charSpeechStyleInput = document.getElementById('charSpeechStyle') as HTMLInputElement;
+const charFlawInput = document.getElementById('charFlaw') as HTMLInputElement;
+const charBioInput = document.getElementById('charBio') as HTMLTextAreaElement;
+
+let charModalMode: 'create' | 'edit' | 'visitor' = 'create';
+let editingAgentId: string | null = null;
+let draftAppearance: AgentAppearance = { ...FALLBACK_APPEARANCE };
+let inspirationCursor = 0;
+
+function showCharError(msg: string): void {
+  charErrorBox.textContent = msg;
+  charErrorBox.classList.remove('hidden');
+}
+
+function clearCharError(): void {
+  charErrorBox.textContent = '';
+  charErrorBox.classList.add('hidden');
+}
+
+function renderCharPreview(): void {
+  charPreviewCtx.clearRect(0, 0, charPreviewCanvas.width, charPreviewCanvas.height);
+  drawChibiCanvas(charPreviewCtx, 78, 82, 134, draftAppearance, {
+    bgColor: `${draftAppearance.outfitColor}2e`,
+  });
+}
+
+function renderCharPickers(): void {
+  const renderSwatches = (
+    containerId: string,
+    options: Array<{ value: string; label: string }>,
+    current: string,
+    onSelect: (val: string) => void
+  ) => {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    el.innerHTML = options
+      .map(
+        (opt) =>
+          `<button type="button" class="swatch-btn ${opt.value.toLowerCase() === current.toLowerCase() ? 'active' : ''}" data-val="${escapeHtml(opt.value)}" title="${escapeHtml(opt.label)}" style="background:${escapeHtml(opt.value)}"></button>`
+      )
+      .join('');
+    el.querySelectorAll<HTMLButtonElement>('.swatch-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.val;
+        if (!v) return;
+        onSelect(v);
+        renderCharPickers();
+        renderCharPreview();
+      });
+    });
+  };
+
+  const renderOptions = <T extends string>(
+    containerId: string,
+    options: Array<{ value: T; label: string }>,
+    current: T,
+    onSelect: (val: T) => void
+  ) => {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    el.innerHTML = options
+      .map(
+        (opt) =>
+          `<button type="button" class="opt-chip ${opt.value === current ? 'active' : ''}" data-val="${escapeHtml(opt.value)}">${escapeHtml(opt.label)}</button>`
+      )
+      .join('');
+    el.querySelectorAll<HTMLButtonElement>('.opt-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.val as T | undefined;
+        if (!v) return;
+        onSelect(v);
+        renderCharPickers();
+        renderCharPreview();
+      });
+    });
+  };
+
+  renderSwatches('pickerSkinTone', SKIN_TONES, draftAppearance.skinTone, (v) => {
+    draftAppearance.skinTone = v;
+  });
+  renderOptions('pickerHairStyle', HAIR_STYLES, draftAppearance.hairStyle, (v) => {
+    draftAppearance.hairStyle = v;
+  });
+  renderSwatches('pickerHairColor', HAIR_COLORS, draftAppearance.hairColor, (v) => {
+    draftAppearance.hairColor = v;
+  });
+  renderOptions('pickerEyeStyle', EYE_STYLES, draftAppearance.eyeStyle, (v) => {
+    draftAppearance.eyeStyle = v;
+  });
+  renderOptions('pickerOutfitStyle', OUTFIT_STYLES, draftAppearance.outfitStyle, (v) => {
+    draftAppearance.outfitStyle = v;
+  });
+  renderSwatches('pickerOutfitColor', OUTFIT_COLORS, draftAppearance.outfitColor, (v) => {
+    draftAppearance.outfitColor = v;
+  });
+  renderOptions('pickerAccessory', ACCESSORY_OPTIONS, draftAppearance.accessory, (v) => {
+    draftAppearance.accessory = v;
+  });
+}
+
+function populateCharFormOptions(): void {
+  const homes = (snapshot?.places ?? []).filter((p) => p.category === 'home');
+  const prevHome = charHomeSelect.value;
+  charHomeSelect.innerHTML = homes
+    .map((h) => `<option value="${escapeHtml(h.id)}">${escapeHtml(h.icon)} ${escapeHtml(h.name)}</option>`)
+    .join('');
+  if (prevHome && homes.some((h) => h.id === prevHome)) {
+    charHomeSelect.value = prevHome;
+  }
+
+  const prevPreset = charSchedulePresetSelect.value;
+  charSchedulePresetSelect.innerHTML = SCHEDULE_PRESETS.map(
+    (p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`
+  ).join('');
+  if (prevPreset && SCHEDULE_PRESETS.some((p) => p.id === prevPreset)) {
+    charSchedulePresetSelect.value = prevPreset;
+  }
+  updateSchedulePresetHint();
+}
+
+function updateSchedulePresetHint(): void {
+  const found = SCHEDULE_PRESETS.find((p) => p.id === charSchedulePresetSelect.value) ?? SCHEDULE_PRESETS[0];
+  charScheduleHint.textContent = found ? found.summary : '';
+}
+
+function applyPersonaInspiration(): void {
+  const insp = PERSONA_INSPIRATIONS[inspirationCursor % PERSONA_INSPIRATIONS.length];
+  inspirationCursor += 1;
+  charNameInput.value = insp.name;
+  charGenderSelect.value = insp.gender;
+  charRoleInput.value = insp.role;
+  charGoalTitleInput.value = insp.goalTitle;
+  charTraitsInput.value = insp.traits.join(', ');
+  charSpeechStyleInput.value = insp.speechStyle;
+  charFlawInput.value = insp.flaw;
+  charBioInput.value = insp.bio;
+  charSchedulePresetSelect.value = insp.schedulePresetId;
+  updateSchedulePresetHint();
+  draftAppearance = randomAppearance();
+  renderCharPickers();
+  renderCharPreview();
+  clearCharError();
+}
+
+function openCreateResidentModal(): void {
+  const count = snapshot?.agents.length ?? 0;
+  if (count >= MAX_RESIDENTS) {
+    showToast(`🏘️ 当前已有 ${count}/${MAX_RESIDENTS} 位居民（8GB 显存单队列软上限），暂不再新增`);
     return;
   }
-  if (!modal.classList.contains('hidden')) modal.classList.add('hidden');
+
+  charModalMode = 'create';
+  editingAgentId = null;
+  charModalCard.classList.remove('edit-mode');
+  charModalTitle.textContent = '✨ 捏一位新居民';
+  charModalSub.textContent = '定制 Q 版样貌与人设，立刻搬进小镇参与社交与自主规划';
+  charSubmitBtn.textContent = '✨ 搬进小镇';
+  charCapHint.textContent = `当前居民 ${count}/${MAX_RESIDENTS}`;
+  charFootHint.textContent = '新居民会自动与邻居建立初始关系并参与每日自主规划';
+
+  populateCharFormOptions();
+  draftAppearance = randomAppearance();
+  renderCharPickers();
+  renderCharPreview();
+  clearCharError();
+
+  if (!charNameInput.value.trim()) {
+    applyPersonaInspiration();
+  }
+
+  charModal.classList.remove('hidden');
+  charNameInput.focus();
+}
+
+function openEditAppearanceModal(agent: AgentState): void {
+  charModalMode = 'edit';
+  editingAgentId = agent.id;
+  charModalCard.classList.add('edit-mode');
+  charModalTitle.textContent = `🎨 编辑形象 · ${agent.name}`;
+  charModalSub.textContent = '修改后立即同步到地图小人、头像条、档案卡与关系网';
+  charSubmitBtn.textContent = '💾 保存形象';
+  charCapHint.textContent = agent.role;
+  charFootHint.textContent = '仅更新外观与主色调，不影响记忆与社交关系';
+
+  draftAppearance = resolveAgentAppearance(agent);
+  renderCharPickers();
+  renderCharPreview();
+  clearCharError();
+  charModal.classList.remove('hidden');
+}
+
+function closeCharModal(): void {
+  charModal.classList.add('hidden');
+  clearCharError();
+}
+
+document.getElementById('btnOpenCreator')?.addEventListener('click', openCreateResidentModal);
+document.getElementById('btnCloseChar')?.addEventListener('click', closeCharModal);
+document.getElementById('btnCancelChar')?.addEventListener('click', closeCharModal);
+charModal.addEventListener('click', (ev) => {
+  if (ev.target === charModal) closeCharModal();
+});
+
+document.getElementById('btnRandomAppearance')?.addEventListener('click', () => {
+  draftAppearance = randomAppearance();
+  renderCharPickers();
+  renderCharPreview();
+});
+
+document.getElementById('btnRandomPersona')?.addEventListener('click', applyPersonaInspiration);
+charSchedulePresetSelect.addEventListener('change', updateSchedulePresetHint);
+charForm.addEventListener('input', () => clearCharError());
+
+charForm.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  clearCharError();
+
+  if (charModalMode === 'visitor') {
+    const vName = snapshot?.visitor?.name || '旅人访客';
+    const sent = snapshot?.visitor?.active
+      ? sendCommand({
+          type: 'update_visitor_profile',
+          name: vName,
+          appearance: { ...draftAppearance },
+        })
+      : sendCommand({
+          type: 'spawn_visitor',
+          name: vName,
+          appearance: { ...draftAppearance },
+        });
+    if (!sent) {
+      showCharError('📡 尚未连接到小镇服务，请稍候重试。');
+      return;
+    }
+    closeCharModal();
+    showToast(`🚶 访客「${vName}」已进入小镇！可用 WASD 或点击地图空地漫步`);
+    if (pendingVisitorChatTargetId) {
+      const targetId = pendingVisitorChatTargetId;
+      pendingVisitorChatTargetId = null;
+      visitorChatTargetId = targetId;
+      openVisitorModal();
+    }
+    return;
+  }
+
+  if (charModalMode === 'edit') {
+    if (!editingAgentId) return;
+    const sent = sendCommand({
+      type: 'update_agent_appearance',
+      agentId: editingAgentId,
+      appearance: { ...draftAppearance },
+      avatarColor: draftAppearance.outfitColor,
+    });
+    if (!sent) {
+      showCharError('📡 尚未连接到小镇服务，保存失败，请稍候重试。');
+      return;
+    }
+    closeCharModal();
+    showToast('🎨 居民形象已更新！');
+    return;
+  }
+
+  // Create mode
+  const count = snapshot?.agents.length ?? 0;
+  if (count >= MAX_RESIDENTS) {
+    showCharError(`✋ 已达到小镇人数上限（${MAX_RESIDENTS} 人），无法继续新增。`);
+    return;
+  }
+
+  const name = charNameInput.value.trim();
+  const role = charRoleInput.value.trim();
+  if (!name) {
+    showCharError('✋ 请先为新居民取一个名字。');
+    charNameInput.focus();
+    return;
+  }
+  if ((snapshot?.agents ?? []).some((a) => a.name === name)) {
+    showCharError(`✋ 小镇里已经有一位叫「${name}」的居民了，换个名字吧。`);
+    charNameInput.focus();
+    return;
+  }
+  if (!role) {
+    showCharError('✋ 请填写职业或身份（例如：植物标本师、胶片摄影师）。');
+    charRoleInput.focus();
+    return;
+  }
+
+  const traits = charTraitsInput.value
+    .split(/[,，、\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+
+  const genderVal = charGenderSelect.value as AgentGender;
+  const sent = sendCommand({
+    type: 'create_resident',
+    resident: {
+      name,
+      gender: genderVal,
+      role,
+      bio: charBioInput.value.trim(),
+      traits,
+      speechStyle: charSpeechStyleInput.value.trim(),
+      flaw: charFlawInput.value.trim(),
+      homeId: charHomeSelect.value || 'home_oak',
+      schedulePresetId: charSchedulePresetSelect.value || SCHEDULE_PRESETS[0].id,
+      goalTitle: charGoalTitleInput.value.trim(),
+      appearance: { ...draftAppearance },
+    },
+  });
+
+  if (!sent) {
+    showCharError('📡 尚未连接到小镇服务，创建失败，请稍候重试。');
+    return;
+  }
+
+  pendingSelectNewResidentName = name;
+  charNameInput.value = '';
+  charRoleInput.value = '';
+  charGoalTitleInput.value = '';
+  charTraitsInput.value = '';
+  charSpeechStyleInput.value = '';
+  charFlawInput.value = '';
+  charBioInput.value = '';
+  closeCharModal();
+  switchTab('agent');
+  showToast(`✨ 欢迎新居民「${name}」搬进小镇！`);
+});
+
+// ==================== 天气切换、小镇日报与访客互动 ====================
+
+const WEATHER_ORDER: WeatherType[] = ['sunny', 'rainy', 'breezy', 'snowy'];
+
+document.getElementById('btnWeather')?.addEventListener('click', () => {
+  const cur = snapshot?.weather?.type ?? 'sunny';
+  const next = WEATHER_ORDER[(WEATHER_ORDER.indexOf(cur) + 1) % WEATHER_ORDER.length];
+  sendCommand({ type: 'set_weather', weather: next });
+});
+
+// ---- 小镇日报 ----
+const newsModal = document.getElementById('newspaperModal') as HTMLDivElement;
+const newsIssueTabs = document.getElementById('newsIssueTabs') as HTMLDivElement;
+const newsContent = document.getElementById('newsContent') as HTMLDivElement;
+let selectedNewsDay: number | null = null;
+
+function renderNewspaperModal(state: WorldSnapshot): void {
+  const issues = state.newspapers ?? [];
+  if (issues.length === 0) {
+    newsIssueTabs.innerHTML = '';
+    newsContent.innerHTML = `<div class="empty-inline" style="padding:24px;text-align:center">
+      📰 还没有印制过日报。点击右上角「🔄 印制今日号外」，立刻汇总今日传闻、关系、约定与送礼高光！
+    </div>`;
+    return;
+  }
+
+  if (!selectedNewsDay || !issues.some((i) => i.day === selectedNewsDay)) {
+    selectedNewsDay = issues[0].day;
+  }
+  const active: DailyNewspaper = issues.find((i) => i.day === selectedNewsDay) ?? issues[0];
+
+  newsIssueTabs.innerHTML = issues
+    .map(
+      (i) =>
+        `<button type="button" class="opt-chip ${i.day === active.day ? 'active' : ''}" data-news-day="${i.day}">第 ${i.day} 天刊</button>`
+    )
+    .join('');
+  newsIssueTabs.querySelectorAll<HTMLButtonElement>('[data-news-day]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      selectedNewsDay = Number(btn.dataset.newsDay);
+      if (snapshot) renderNewspaperModal(snapshot);
+    });
+  });
+
+  newsContent.innerHTML = `
+    <div class="news-masthead">
+      <div class="news-kicker">
+        <span>📅 纪事：第 ${active.day} 天</span>
+        <span>${escapeHtml(active.weatherIcon)} ${escapeHtml(active.weatherLabel)} · 刊发于第 ${active.publishedDay} 天 ${escapeHtml(active.publishedTimeStr)}</span>
+      </div>
+      <h3 class="news-headline">${escapeHtml(active.headline)}</h3>
+      <div class="news-subhead">${escapeHtml(active.subhead)}</div>
+    </div>
+    <div class="news-stats-bar">
+      <span class="news-stat-pill">💬 对话 <strong>${active.stats.conversations}</strong></span>
+      <span class="news-stat-pill">🤝 赴约 <strong>${active.stats.promisesKept}</strong></span>
+      <span class="news-stat-pill">💔 爽约 <strong>${active.stats.promisesBroken}</strong></span>
+      <span class="news-stat-pill">🎁 送礼 <strong>${active.stats.giftsExchanged}</strong></span>
+      <span class="news-stat-pill">📡 活跃传闻 <strong>${active.stats.activeRumors}</strong></span>
+    </div>
+    <div class="news-highlights">
+      ${active.highlights
+        .map(
+          (h) => `<div class="news-item">
+          <div class="news-item-title">${escapeHtml(h.icon)} ${escapeHtml(h.title)}</div>
+          <div class="news-item-detail">${escapeHtml(h.detail)}</div>
+        </div>`
+        )
+        .join('')}
+    </div>
+  `;
+}
+
+function openNewspaperModal(): void {
+  newsModal.classList.remove('hidden');
+  if (snapshot && (snapshot.newspapers ?? []).length === 0) {
+    sendCommand({ type: 'generate_newspaper' });
+  }
+  if (snapshot) renderNewspaperModal(snapshot);
+}
+
+document.getElementById('btnOpenNewspaper')?.addEventListener('click', openNewspaperModal);
+document.getElementById('btnCloseNews')?.addEventListener('click', () => newsModal.classList.add('hidden'));
+newsModal.addEventListener('click', (ev) => {
+  if (ev.target === newsModal) newsModal.classList.add('hidden');
+});
+document.getElementById('btnRefreshNews')?.addEventListener('click', () => {
+  sendCommand({ type: 'generate_newspaper' });
+  showToast('📰 已印制最新一期《小镇日报》！');
+});
+
+// ---- 访客化身 & 亲自搭话 ----
+const visitorModal = document.getElementById('visitorModal') as HTMLDivElement;
+const visitorProfileBox = document.getElementById('visitorProfileBox') as HTMLDivElement;
+const visitorBackpack = document.getElementById('visitorBackpack') as HTMLDivElement;
+const visitorShop = document.getElementById('visitorShop') as HTMLDivElement;
+const visitorChatTarget = document.getElementById('visitorChatTarget') as HTMLSelectElement;
+const visitorAffinityBadge = document.getElementById('visitorAffinityBadge') as HTMLSpanElement;
+const visitorChatLog = document.getElementById('visitorChatLog') as HTMLDivElement;
+const visitorGiftSelect = document.getElementById('visitorGiftSelect') as HTMLSelectElement;
+const visitorSpreadRumor = document.getElementById('visitorSpreadRumor') as HTMLInputElement;
+const visitorChatInput = document.getElementById('visitorChatInput') as HTMLInputElement;
+const visitorChatForm = document.getElementById('visitorChatForm') as HTMLFormElement;
+
+let visitorChatTargetId = '';
+let pendingVisitorChatTargetId: string | null = null;
+let lastVisitorModalSig = '';
+
+function openVisitorAppearanceModal(forChatAgentId?: string): void {
+  pendingVisitorChatTargetId = forChatAgentId ?? null;
+  charModalMode = 'visitor';
+  editingAgentId = null;
+  charModalCard.classList.add('edit-mode');
+  const isEditing = Boolean(snapshot?.visitor?.active);
+  charModalTitle.textContent = isEditing ? '🎨 调整访客形象' : '🚶 定制你的访客形象';
+  charModalSub.textContent = '定制好 Q 版外观后即可走进小镇，点击空地或按 WASD 漫步并与居民聊天';
+  charSubmitBtn.textContent = isEditing ? '💾 保存访客形象' : '🚶 走进小镇';
+  charCapHint.textContent = `访客：${snapshot?.visitor?.name || '旅人访客'}`;
+  charFootHint.textContent = '你可以随时在访客窗口中修改名字、买礼物或离开小镇';
+
+  draftAppearance = normalizeAppearance(snapshot?.visitor?.appearance, FALLBACK_APPEARANCE);
+  renderCharPickers();
+  renderCharPreview();
+  clearCharError();
+  charModal.classList.remove('hidden');
+}
+
+function openVisitorChatForAgent(agentId: string): void {
+  if (!snapshot?.visitor?.active) {
+    openVisitorAppearanceModal(agentId);
+    return;
+  }
+  visitorChatTargetId = agentId;
+  openVisitorModal();
+}
+
+function openVisitorModal(): void {
+  if (!snapshot?.visitor?.active) {
+    openVisitorAppearanceModal();
+    return;
+  }
+  if (!visitorChatTargetId || !snapshot.agents.some((a) => a.id === visitorChatTargetId)) {
+    visitorChatTargetId = selectedAgentId || snapshot.agents[0]?.id || '';
+  }
+  lastVisitorModalSig = '';
+  visitorModal.classList.remove('hidden');
+  renderVisitorModal(snapshot);
+  visitorChatInput.focus();
+}
+
+function renderVisitorModal(state: WorldSnapshot): void {
+  const v = state.visitor;
+  if (!v) return;
+
+  if (!visitorChatTargetId || !state.agents.some((a) => a.id === visitorChatTargetId)) {
+    visitorChatTargetId = state.agents[0]?.id || '';
+  }
+
+  const targetAgent = state.agents.find((a) => a.id === visitorChatTargetId);
+  const chatHistory = (v.chats?.[visitorChatTargetId] ?? []);
+  const sig = JSON.stringify({
+    active: v.active,
+    name: v.name,
+    app: v.appearance,
+    coins: v.coins,
+    inv: v.inventory.map((i) => i.id),
+    place: v.currentPlaceId,
+    target: visitorChatTargetId,
+    aff: v.affinities?.[visitorChatTargetId] ?? 55,
+    chatting: v.chattingWithId,
+    chatLen: chatHistory.length,
+    chatLast: chatHistory[chatHistory.length - 1]?.id,
+    agents: state.agents.map((a) => [a.id, a.name, a.currentPlaceId]),
+  });
+  if (sig === lastVisitorModalSig) return;
+  lastVisitorModalSig = sig;
+
+  const curPlace = state.places.find((p) => p.id === v.currentPlaceId);
+  visitorProfileBox.innerHTML = `
+    <div class="profile-avatar chibi-avatar">${renderChibiSvg(v.appearance, 46)}</div>
+    <div class="visitor-profile-meta">
+      <div class="visitor-profile-name">⭐ ${escapeHtml(v.name)} · <span style="color:#fbbf24">🪙 ${v.coins}</span></div>
+      <div class="visitor-profile-sub">📍 ${curPlace ? `${escapeHtml(curPlace.icon)} ${escapeHtml(curPlace.name)}` : '小镇街道'} · WASD / 点击空地走动</div>
+      <div class="visitor-profile-btns">
+        <button type="button" id="btnEditVisitorLook" class="opt-chip">🎨 换装</button>
+        <button type="button" id="btnRenameVisitor" class="opt-chip">✏️ 改名</button>
+        <button type="button" id="btnLeaveTown" class="opt-chip">🚪 离开</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btnEditVisitorLook')?.addEventListener('click', () => {
+    visitorModal.classList.add('hidden');
+    openVisitorAppearanceModal();
+  });
+  document.getElementById('btnRenameVisitor')?.addEventListener('click', () => {
+    const next = prompt('请输入新的访客称呼（最多 16 字）：', v.name);
+    if (next && next.trim()) {
+      sendCommand({ type: 'update_visitor_profile', name: next.trim().slice(0, 16) });
+    }
+  });
+  document.getElementById('btnLeaveTown')?.addEventListener('click', () => {
+    sendCommand({ type: 'despawn_visitor' });
+    visitorModal.classList.add('hidden');
+    showToast('👋 访客已暂时离开小镇，随时可再次进入');
+  });
+
+  // Backpack
+  visitorBackpack.innerHTML =
+    v.inventory.length > 0
+      ? v.inventory
+          .map(
+            (i) =>
+              `<span class="inv-chip">${escapeHtml(i.emoji)} ${escapeHtml(i.name)}</span>`
+          )
+          .join('')
+      : `<span class="empty-inline">背包空空的，可在下方特产铺购买礼物</span>`;
+
+  // Shop
+  const full = v.inventory.length >= MAX_INVENTORY_SIZE;
+  visitorShop.innerHTML = ITEM_CATALOG.map((cat) => {
+    const canBuy = !full && v.coins >= cat.price;
+    return `<div class="shop-row">
+      <span>${escapeHtml(cat.emoji)} ${escapeHtml(cat.name)}</span>
+      <button type="button" class="shop-buy-btn" data-buy-item="${escapeHtml(cat.itemId)}" ${canBuy ? '' : 'disabled'}>🪙 ${cat.price}</button>
+    </div>`;
+  }).join('');
+  visitorShop.querySelectorAll<HTMLButtonElement>('[data-buy-item]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const itemId = btn.dataset.buyItem;
+      if (itemId) sendCommand({ type: 'visitor_buy_item', itemId });
+    });
+  });
+
+  // Target selector
+  visitorChatTarget.innerHTML = state.agents
+    .map((a) => {
+      const p = state.places.find((x) => x.id === a.currentPlaceId);
+      return `<option value="${escapeHtml(a.id)}" ${a.id === visitorChatTargetId ? 'selected' : ''}>${escapeHtml(a.name)}（${escapeHtml(p?.name || '街道')}）</option>`;
+    })
+    .join('');
+
+  const aff = v.affinities?.[visitorChatTargetId] ?? 55;
+  visitorAffinityBadge.textContent = `❤️ ${targetAgent?.name || '居民'}好感 ${aff}/100`;
+
+  // Gift dropdown
+  const prevGift = visitorGiftSelect.value;
+  visitorGiftSelect.innerHTML =
+    `<option value="">不送礼物</option>` +
+    v.inventory
+      .map(
+        (i) =>
+          `<option value="${escapeHtml(i.id)}">${escapeHtml(i.emoji)} ${escapeHtml(i.name)}</option>`
+      )
+      .join('');
+  if (prevGift && v.inventory.some((i) => i.id === prevGift)) {
+    visitorGiftSelect.value = prevGift;
+  }
+
+  // Chat log
+  if (chatHistory.length === 0) {
+    visitorChatLog.innerHTML = `<div class="empty-inline" style="margin:auto;text-align:center">
+      💬 还没有和 ${escapeHtml(targetAgent?.name || '这位居民')} 聊过天。<br/>打个招呼，或者顺手送一份小礼物吧！
+    </div>`;
+  } else {
+    visitorChatLog.innerHTML =
+      chatHistory
+        .map(
+          (m) => `<div class="vchat-bubble ${m.sender}">
+        <div class="vchat-meta">${escapeHtml(m.senderName)} · 第${m.day}天 ${escapeHtml(m.timeStr)}</div>
+        ${m.giftItemName ? `<div class="vchat-gift-tag">🎁 附赠礼物：${escapeHtml(m.giftItemName)}</div>` : ''}
+        <div>${escapeHtml(m.text)}</div>
+      </div>`
+        )
+        .join('') +
+      (v.chattingWithId === visitorChatTargetId
+        ? `<div class="vchat-bubble agent"><em>💭 ${escapeHtml(targetAgent?.name || '居民')} 正在思考回复…</em></div>`
+        : '');
+    visitorChatLog.scrollTop = visitorChatLog.scrollHeight;
+  }
+}
+
+document.getElementById('btnOpenVisitor')?.addEventListener('click', openVisitorModal);
+document.getElementById('btnCloseVisitor')?.addEventListener('click', () => visitorModal.classList.add('hidden'));
+visitorModal.addEventListener('click', (ev) => {
+  if (ev.target === visitorModal) visitorModal.classList.add('hidden');
+});
+
+visitorChatTarget.addEventListener('change', () => {
+  visitorChatTargetId = visitorChatTarget.value;
+  lastVisitorModalSig = '';
+  if (snapshot) renderVisitorModal(snapshot);
+});
+
+visitorChatForm.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const text = visitorChatInput.value.trim();
+  if (!text || !visitorChatTargetId) return;
+  const giftItemId = visitorGiftSelect.value || undefined;
+  const spreadAsRumor = visitorSpreadRumor.checked;
+  const sent = sendCommand({
+    type: 'visitor_chat',
+    agentId: visitorChatTargetId,
+    text,
+    giftItemId,
+    spreadAsRumor,
+  });
+  if (!sent) {
+    showToast('📡 尚未连接到小镇服务，请稍候再试');
+    return;
+  }
+  visitorChatInput.value = '';
+  visitorGiftSelect.value = '';
+  visitorSpreadRumor.checked = false;
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    if (!visitorModal.classList.contains('hidden')) {
+      visitorModal.classList.add('hidden');
+      return;
+    }
+    if (!newsModal.classList.contains('hidden')) {
+      newsModal.classList.add('hidden');
+      return;
+    }
+    if (!charModal.classList.contains('hidden')) {
+      closeCharModal();
+      return;
+    }
+    if (!injectModal.classList.contains('hidden')) {
+      closeInjectModal();
+      return;
+    }
+    if (!modal.classList.contains('hidden')) modal.classList.add('hidden');
+    return;
+  }
+
+  // WASD / Arrow key movement for active visitor when no input or modal is active
+  if (!snapshot?.visitor?.active) return;
+  const tag = (document.activeElement?.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (
+    !visitorModal.classList.contains('hidden') ||
+    !newsModal.classList.contains('hidden') ||
+    !charModal.classList.contains('hidden') ||
+    !injectModal.classList.contains('hidden') ||
+    !modal.classList.contains('hidden')
+  ) {
+    return;
+  }
+
+  let dx = 0;
+  let dy = 0;
+  if (ev.key === 'w' || ev.key === 'W' || ev.key === 'ArrowUp') dy = -1;
+  else if (ev.key === 's' || ev.key === 'S' || ev.key === 'ArrowDown') dy = 1;
+  else if (ev.key === 'a' || ev.key === 'A' || ev.key === 'ArrowLeft') dx = -1;
+  else if (ev.key === 'd' || ev.key === 'D' || ev.key === 'ArrowRight') dx = 1;
+  if (dx !== 0 || dy !== 0) {
+    ev.preventDefault();
+    sendCommand({ type: 'step_visitor', dx, dy });
+  }
 });
 
 updateTabUI();

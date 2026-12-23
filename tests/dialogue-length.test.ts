@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   DIALOGUE_AVG_MIN_CHARS,
+  hasDialogueRepetition,
   isDialogueLengthAcceptable,
   measureDialogueLength,
 } from '../src/sim/llmQueue.js';
@@ -14,6 +15,8 @@ interface CapturedRequest {
   system: string;
   user: string;
   maxTokens: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
 }
 
 const turn = (speaker: string, text: string): string => `${speaker}: ${text}`;
@@ -56,20 +59,26 @@ async function startFakeLlm(reply: string | string[]) {
       let system = '';
       let user = '';
       let maxTokens = 0;
+      let frequencyPenalty: number | undefined;
+      let presencePenalty: number | undefined;
       try {
         const parsed = JSON.parse(body || '{}') as {
           messages?: Array<{ role?: string; content?: string }>;
           max_tokens?: number;
+          frequency_penalty?: number;
+          presence_penalty?: number;
         };
         system = parsed.messages?.[0]?.content ?? '';
         user = parsed.messages?.[1]?.content ?? '';
         maxTokens = Number(parsed.max_tokens ?? 0);
+        frequencyPenalty = parsed.frequency_penalty;
+        presencePenalty = parsed.presence_penalty;
       } catch {
         // ignore malformed test body
       }
       let content = '好的。';
       if (system.includes('叙事与社交演化引擎')) {
-        requests.push({ system, user, maxTokens });
+        requests.push({ system, user, maxTokens, frequencyPenalty, presencePenalty });
         content = replies[Math.min(requests.length - 1, replies.length - 1)];
       } else if (system.includes('每日日程规划器')) {
         content = 'not json at all';
@@ -209,4 +218,40 @@ test('dialogue length: terse 20-ish conflict lines fail the floor and trigger on
   assert.equal(done.source, 'llm', '重写成功后应保留 LLM 对话');
   assert.equal(done.turns.length, 6);
   assert.ok(measureDialogueLength(done.turns).averageChars >= 30, '最终对话应达到平均 30 字以上');
+});
+
+test('dialogue repetition: echo/copied turns are detected and retried with repetition penalties', async () => {
+  const echoTurns = [
+    { text: '你这话说得倒是挺像咖啡豆，表面平静，内里却藏着火药味。我这新配方可是花了好几天心血。' },
+    { text: '你这话说得倒是挺像咖啡豆，表面平静，内里却藏着火药味。我这8GB显卡可比预言家靠谱多了。' },
+  ];
+  assert.equal(hasDialogueRepetition(echoTurns), true);
+  assert.equal(
+    hasDialogueRepetition([
+      { text: '今天的阳光落在咖啡杯沿上，我忽然觉得秋天真的来了，你那边画得怎么样？' },
+      { text: '我刚画完一张小镇的速写，颜色比去年柔和了不少，可能是最近心情变好的缘故。' },
+    ]),
+    false
+  );
+
+  const echoReply = [
+    '林夏: 你昨晚是不是又在熬夜画插画？我刚从阿杰那儿听说新肉桂卷出炉了，你记得去尝尝。',
+    '苏晴: 哎呀我昨晚确实画到凌晨两点，不过你别担心，我今天下午肯定早点收工去休息。',
+    '林夏: 你这话说得倒是挺像咖啡豆，表面平静，内里却藏着火药味。我这新配方花了好几天心血。',
+    '苏晴: 你这话说得倒是挺像咖啡豆，表面平静，内里却藏着火药味。我今天下午肯定早点收工去休息。',
+    '林夏: 那你得答应我，今天下午去银杏广场，我跟周伯说好要一起看看秋叶，你别只顾着画画。',
+    '苏晴: 好吧好吧，我答应你，今天下午去银杏广场，我跟周伯说好要一起看看秋叶，你别只顾着画画。',
+    '摘要: 林夏关心苏晴熬夜画画，两人约好下午去银杏广场散步。',
+    '好感变化: 2',
+    '林夏印象: 苏晴熬夜赶稿但愿意听劝',
+    '苏晴印象: 林夏总是很关心我的作息',
+  ].join('\n');
+
+  const { done, requests } = await runDialogueCase(6, [echoReply, dialogueReply(6)]);
+  assert.ok(requests.length >= 2, '复读对话应触发重写重试');
+  assert.ok((requests[0].frequencyPenalty ?? 0) > 0, '应携带 frequency_penalty');
+  assert.ok((requests[0].presencePenalty ?? 0) > 0, '应携带 presence_penalty');
+  assert.ok(requests[1].user.includes('复读或照抄'), '重试提示应指出复读照抄');
+  assert.equal(done.source, 'llm');
+  assert.equal(hasDialogueRepetition(done.turns), false, '重写后不应再存在复读');
 });

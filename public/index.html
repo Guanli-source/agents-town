@@ -10,10 +10,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">🏘️</span>
-      <div>
-        <h1>Agents Town</h1>
-        <span class="brand-sub">RTX 5060 8GB · 向量记忆 + 每日反思 + 关系演化</span>
-      </div>
+      <h1>Agents Town</h1>
     </div>
 
     <div class="clock-bar">
@@ -21,9 +18,10 @@
         <span id="periodIcon">🌅</span>
         <span id="dayText">第 1 天</span>
         <strong id="timeText">08:00</strong>
+        <button id="btnWeather" class="weather-pill" type="button" title="点击切换天气">☀️ 晴朗微风</button>
       </div>
       <div class="speed-controls">
-        <button id="btnPause" class="speed-btn" title="暂停/继续">⏸ 暂停</button>
+        <button id="btnPause" class="speed-btn" title="暂停/继续">⏸</button>
         <button data-speed="1" class="speed-btn active">1x</button>
         <button data-speed="3" class="speed-btn">3x</button>
         <button data-speed="8" class="speed-btn">8x</button>
@@ -31,16 +29,14 @@
     </div>
 
     <div class="llm-bar">
-      <button id="btnOpenInject" class="inject-top-btn" type="button" title="向小镇投出一条消息：活动、流言、通知或突发">📣 投石问路</button>
-      <div class="db-pill" title="SQLite 实时持久化存储 (data/town.sqlite)">
-        <span>💾 SQLite</span>
-        <span id="dbStatsText" class="db-stats">记忆 0 · 对话 0</span>
-        <button id="btnResetWorld" class="reset-btn" title="清空 SQLite 存档并重新从第 1 天 08:00 开始">🔄 重置</button>
-      </div>
-      <button id="btnOpenLLM" class="llm-pill" title="点击配置本地 Ollama / LM Studio">
+      <button id="btnOpenVisitor" class="visitor-top-btn" type="button" title="化身访客进入小镇">🚶 访客</button>
+      <button id="btnOpenNewspaper" class="news-top-btn" type="button" title="查看小镇日报">📰 日报</button>
+      <button id="btnOpenCreator" class="creator-top-btn" type="button" title="捏一位新居民">✨ 捏人</button>
+      <button id="btnOpenInject" class="inject-top-btn" type="button" title="投出活动/流言/突发消息">📣 投石</button>
+      <button id="btnOpenLLM" class="llm-pill" title="模型与存档设置">
         <span id="llmDot" class="status-dot fallback"></span>
-        <span id="llmLabel">检测本地模型中...</span>
-        <span id="llmMeta" class="llm-meta">队列 0</span>
+        <span id="llmLabel">检测中...</span>
+        <span id="llmMeta" class="llm-meta">0</span>
       </button>
     </div>
   </header>
@@ -51,13 +47,13 @@
         <canvas id="townCanvas" width="952" height="612"></canvas>
       </div>
       <div class="map-legend">
-        <span>🖱️ 点击地图小人或右侧头像可查看向量记忆、社交关系图谱与触发深度反思</span>
         <span class="legend-items">
-          <i><b style="background:#f59e0b"></b>行走/专注</i>
-          <i><b style="background:#22c55e"></b>偶遇对话</i>
-          <i><b style="background:#c084fc"></b>深度反思</i>
-          <i><b style="background:#64748b"></b>睡眠休息</i>
+          <i><b style="background:#f59e0b"></b>行动</i>
+          <i><b style="background:#22c55e"></b>对话</i>
+          <i><b style="background:#c084fc"></b>反思</i>
+          <i><b style="background:#64748b"></b>休息</i>
         </span>
+        <span id="mapLegendHint" class="legend-hint">点击角色查看档案 · 访客模式支持 WASD / 点击走动</span>
       </div>
     </section>
 
@@ -65,11 +61,11 @@
       <div id="agentStrip" class="agent-strip"></div>
 
       <div class="tabs">
-        <button id="tabAgent" class="tab-btn active" type="button">🧠 档案 &amp; 记忆</button>
-        <button id="tabPlan" class="tab-btn" type="button">📅 今日计划</button>
-        <button id="tabRumors" class="tab-btn" type="button">📡 传闻链 <span id="messageCountBadge" class="badge">0</span></button>
-        <button id="tabRelations" class="tab-btn" type="button">🕸️ 社交关系网</button>
-        <button id="tabRadio" class="tab-btn" type="button">📻 对话电台 <span id="convCountBadge" class="badge">0</span></button>
+        <button id="tabAgent" class="tab-btn active" type="button">档案</button>
+        <button id="tabPlan" class="tab-btn" type="button">计划</button>
+        <button id="tabRumors" class="tab-btn" type="button">传闻 <span id="messageCountBadge" class="badge">0</span></button>
+        <button id="tabRelations" class="tab-btn" type="button">关系</button>
+        <button id="tabRadio" class="tab-btn" type="button">电台 <span id="convCountBadge" class="badge">0</span></button>
       </div>
 
       <div id="panelAgent" class="tab-panel">
@@ -94,6 +90,200 @@
     </aside>
   </main>
 
+  <!-- 《小镇日报》弹窗 -->
+  <div id="newspaperModal" class="modal-backdrop hidden">
+    <div class="modal-card news-modal-card" role="dialog" aria-modal="true" aria-labelledby="newsModalTitle">
+      <div class="modal-header news-header">
+        <h2 id="newsModalTitle">📰 小镇日报</h2>
+        <div class="news-header-actions">
+          <button id="btnRefreshNews" type="button" class="chip-btn">🔄 印制号外</button>
+          <button id="btnCloseNews" class="icon-btn" type="button" aria-label="关闭小镇日报">✕</button>
+        </div>
+      </div>
+      <div class="modal-body news-body">
+        <div id="newsIssueTabs" class="news-issue-tabs"></div>
+        <div id="newsContent" class="news-paper-sheet"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 访客互动 / 搭话 / 商店弹窗 -->
+  <div id="visitorModal" class="modal-backdrop hidden">
+    <div class="modal-card visitor-modal-card" role="dialog" aria-modal="true" aria-labelledby="visitorModalTitle">
+      <div class="modal-header">
+        <h2 id="visitorModalTitle">🚶 访客互动</h2>
+        <button id="btnCloseVisitor" class="icon-btn" type="button" aria-label="关闭访客窗口">✕</button>
+      </div>
+      <div class="modal-body visitor-body">
+        <div class="visitor-left-col">
+          <div id="visitorProfileBox" class="visitor-profile-box"></div>
+          <div class="visitor-section-title">🎒 背包</div>
+          <div id="visitorBackpack" class="visitor-backpack"></div>
+          <div class="visitor-section-title">🛍️ 特产铺</div>
+          <div id="visitorShop" class="visitor-shop"></div>
+        </div>
+        <div class="visitor-chat-col">
+          <div class="visitor-chat-top">
+            <label class="visitor-target-label">
+              <span>搭话对象：</span>
+              <select id="visitorChatTarget"></select>
+            </label>
+            <span id="visitorAffinityBadge" class="visitor-affinity-badge">❤️ 好感 55</span>
+          </div>
+          <div id="visitorChatLog" class="visitor-chat-log"></div>
+          <form id="visitorChatForm" class="visitor-chat-form">
+            <div class="visitor-chat-options">
+              <label class="visitor-gift-label">
+                <span>🎁 附赠礼物：</span>
+                <select id="visitorGiftSelect">
+                  <option value="">不送礼物</option>
+                </select>
+              </label>
+              <label class="visitor-rumor-check">
+                <input type="checkbox" id="visitorSpreadRumor" />
+                <span>🗣️ 作为传闻告诉对方</span>
+              </label>
+            </div>
+            <div class="visitor-input-row">
+              <input id="visitorChatInput" type="text" maxlength="180" placeholder="输入你想对居民说的话…" autocomplete="off" />
+              <button id="btnSendVisitorChat" type="submit" class="primary-btn">发送</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 捏人 / 编辑形象弹窗 -->
+  <div id="characterModal" class="modal-backdrop hidden">
+    <div class="modal-card char-modal-card" id="charModalCard" role="dialog" aria-modal="true" aria-labelledby="charModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="charModalTitle">✨ 捏新居民</h2>
+          <div id="charModalSub" class="char-modal-sub"></div>
+        </div>
+        <button id="btnCloseChar" class="icon-btn" type="button" aria-label="关闭捏人弹窗">✕</button>
+      </div>
+      <form id="charForm" novalidate>
+        <div class="modal-body char-modal-body" id="charModalBody">
+          <!-- 左侧：实时形象预览 + 外观定制 -->
+          <div class="char-appearance-col">
+            <div class="char-preview-box">
+              <canvas id="charPreviewCanvas" width="156" height="156"></canvas>
+              <div class="char-preview-actions">
+                <button type="button" id="btnRandomAppearance" class="chip-btn">🎲 随机外观</button>
+                <span id="charCapHint" class="char-cap-hint"></span>
+              </div>
+            </div>
+
+            <div class="char-picker-group">
+              <div class="char-picker-label">肤色</div>
+              <div id="pickerSkinTone" class="swatch-row"></div>
+            </div>
+            <div class="char-picker-group">
+              <div class="char-picker-label">发型</div>
+              <div id="pickerHairStyle" class="option-chip-row"></div>
+            </div>
+            <div class="char-picker-group">
+              <div class="char-picker-label">发色</div>
+              <div id="pickerHairColor" class="swatch-row"></div>
+            </div>
+            <div class="char-picker-group">
+              <div class="char-picker-label">眉眼表情</div>
+              <div id="pickerEyeStyle" class="option-chip-row"></div>
+            </div>
+            <div class="char-picker-group">
+              <div class="char-picker-label">服装款式</div>
+              <div id="pickerOutfitStyle" class="option-chip-row"></div>
+            </div>
+            <div class="char-picker-group">
+              <div class="char-picker-label">服装主色</div>
+              <div id="pickerOutfitColor" class="swatch-row"></div>
+            </div>
+            <div class="char-picker-group">
+              <div class="char-picker-label">配饰</div>
+              <div id="pickerAccessory" class="option-chip-row"></div>
+            </div>
+          </div>
+
+          <!-- 右侧：人设与生活配置（仅新建模式显示） -->
+          <div class="char-persona-col" id="charPersonaCol">
+            <div class="char-persona-head">
+              <span>🪪 人设与生活配置</span>
+              <button type="button" id="btnRandomPersona" class="chip-btn">🎲 随机人设灵感</button>
+            </div>
+
+            <div class="char-grid-2">
+              <label class="field">
+                <span>姓名 <em class="field-required">必填</em></span>
+                <input id="charName" type="text" maxlength="16" placeholder="如：顾清禾" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>性别</span>
+                <select id="charGender">
+                  <option value="female">♀ 女</option>
+                  <option value="male">♂ 男</option>
+                  <option value="non-binary">⚧ 非二元</option>
+                  <option value="unspecified">未设定</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="char-grid-2">
+              <label class="field">
+                <span>职业 / 身份 <em class="field-required">必填</em></span>
+                <input id="charRole" type="text" maxlength="24" placeholder="如：植物标本师" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>住处</span>
+                <select id="charHome"></select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>日常作息模板</span>
+              <select id="charSchedulePreset"></select>
+              <small id="charScheduleHint" class="char-field-hint"></small>
+            </label>
+
+            <label class="field">
+              <span>个人目标 <em class="field-optional">会写进每日自主规划</em></span>
+              <input id="charGoalTitle" type="text" maxlength="48" placeholder="如：制作一本《小镇四季植物图鉴》" autocomplete="off" />
+            </label>
+
+            <label class="field">
+              <span>性格特质 <em class="field-optional">逗号或空格分隔，最多 4 个</em></span>
+              <input id="charTraits" type="text" maxlength="48" placeholder="如：细腻温柔, 自然系, 慢热" autocomplete="off" />
+            </label>
+
+            <label class="field">
+              <span>说话风格</span>
+              <input id="charSpeechStyle" type="text" maxlength="80" placeholder="如：轻声细语，常拿花草季节打比方" autocomplete="off" />
+            </label>
+
+            <label class="field">
+              <span>性格小缺点</span>
+              <input id="charFlaw" type="text" maxlength="80" placeholder="如：沉浸在爱好里容易忘掉时间" autocomplete="off" />
+            </label>
+
+            <label class="field">
+              <span>角色简介</span>
+              <textarea id="charBio" rows="2" maxlength="160" placeholder="写一两句关于这位新居民的背景故事…"></textarea>
+            </label>
+          </div>
+        </div>
+
+        <div id="charError" class="inject-error hidden" role="alert"></div>
+
+        <div class="modal-footer inject-footer">
+          <span id="charFootHint" class="inject-foot-hint">存档自动保存至 SQLite，旧档无需重置</span>
+          <button id="btnCancelChar" type="button" class="secondary-btn">取消</button>
+          <button id="btnSubmitChar" type="submit" class="primary-btn">✨ 搬进小镇</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 投石问路弹窗 -->
   <div id="injectModal" class="modal-backdrop hidden">
     <div class="modal-card inject-card" role="dialog" aria-modal="true" aria-labelledby="injectModalTitle">
@@ -103,13 +293,8 @@
       </div>
       <form id="injectForm" novalidate>
         <div class="modal-body inject-body">
-          <p class="modal-tip">
-            往小镇的湖面投一颗石子：它会变成居民之间口耳相传的
-            <strong>活动 / 流言 / 通知 / 突发</strong>。居民会据此行动、调整今日计划，甚至许下约定。
-          </p>
-
           <div class="preset-row inject-presets">
-            <span>快捷预设：</span>
+            <span>预设：</span>
             <button type="button" class="chip-btn" data-inject-preset="market">🎪 秋季市集</button>
             <button type="button" class="chip-btn" data-inject-preset="blackout">⚡ 工坊停电</button>
           </div>
@@ -187,49 +372,52 @@
     </div>
   </div>
 
-  <!-- 本地 LLM 配置抽屉弹窗 -->
+  <!-- 本地 LLM & 存档设置弹窗 -->
   <div id="llmModal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h2>⚡ 本地大模型与向量检索配置 (8GB 显存优化)</h2>
+        <h2>⚙️ 模型与存档设置</h2>
         <button id="btnCloseLLM" class="icon-btn">✕</button>
       </div>
       <div class="modal-body">
-        <p class="modal-tip">
-          采用 <strong>单并发串行队列 + Nomic 768维本地向量记忆检索</strong>：推荐搭配
-          <code>qwen/qwen3-4b</code> + <code>text-embedding-nomic-embed-text-v1.5</code>。
-        </p>
+        <div class="db-manage-row">
+          <div>
+            <strong>💾 本地存档</strong>
+            <span id="dbStatsText" class="db-stats">记忆 0 · 对话 0</span>
+          </div>
+          <button id="btnResetWorld" class="reset-btn" type="button" title="清空存档并回到第 1 天">🔄 重置世界</button>
+        </div>
 
         <div class="preset-row">
           <span>快捷预设：</span>
-          <button type="button" id="presetLMStudio" class="chip-btn">LM Studio (127.0.0.1:1234)</button>
-          <button type="button" id="presetOllama" class="chip-btn">Ollama (127.0.0.1:11434)</button>
+          <button type="button" id="presetLMStudio" class="chip-btn">LM Studio (1234)</button>
+          <button type="button" id="presetOllama" class="chip-btn">Ollama (11434)</button>
         </div>
 
         <label class="field">
-          <span>OpenAI 兼容接口地址 (Base URL)</span>
+          <span>接口地址 (Base URL)</span>
           <input id="inputBaseUrl" type="text" placeholder="http://127.0.0.1:1234/v1" />
         </label>
 
         <label class="field">
-          <span>对话模型名称 (Chat Model ID)</span>
+          <span>对话模型 (Model ID)</span>
           <div class="model-input-row">
             <input id="inputModel" type="text" placeholder="qwen/qwen3-4b" />
             <select id="selectDetectedModels" title="已探测到的本地模型">
-              <option value="">-- 自动探测列表 --</option>
+              <option value="">-- 自动探测 --</option>
             </select>
           </div>
         </label>
 
         <label class="checkbox-field">
           <input id="inputNoThink" type="checkbox" checked />
-          <span>关闭推理模型长思考链 (<code>/no_think</code>，大幅降低 Qwen3/R1 延迟与显存波动)</span>
+          <span>关闭长思考链 (<code>/no_think</code>)</span>
         </label>
 
         <div id="llmDiagBox" class="diag-box"></div>
       </div>
       <div class="modal-footer">
-        <button id="btnProbeOnly" class="secondary-btn">🔍 自动扫描端口</button>
+        <button id="btnProbeOnly" class="secondary-btn">🔍 扫描端口</button>
         <button id="btnSaveLLM" class="primary-btn">保存并重连</button>
       </div>
     </div>

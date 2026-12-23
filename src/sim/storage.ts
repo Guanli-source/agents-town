@@ -2,15 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeGender, normalizeGoal, normalizeMood } from './agents.js';
+import { FALLBACK_APPEARANCE, normalizeAppearance } from './appearance.js';
+import { DEFAULT_COINS, normalizeCoins, normalizeInventory } from './economy.js';
+import { normalizeWeatherState } from './newspaper.js';
 import { normalizeDailyPlan } from './planning.js';
 import {
+  AgentAppearance,
   AgentGender,
   AgentGoal,
   AgentState,
   ConversationRecord,
   ConversationTurn,
+  DailyNewspaper,
   DailyPlan,
   DialogueTone,
+  GiftEventRecord,
+  InventoryItem,
   MoodState,
   LLMConfig,
   MemoryEntry,
@@ -20,7 +27,16 @@ import {
   RelationshipEdge,
   ScheduleItem,
   TownMessage,
+  VisitorState,
+  WeatherState,
 } from './types.js';
+
+export interface WorldExtras {
+  weather?: WeatherState;
+  visitor?: Partial<VisitorState>;
+  newspapers?: DailyNewspaper[];
+  recentGifts?: GiftEventRecord[];
+}
 
 export interface LoadedWorldState {
   tick: number;
@@ -34,12 +50,14 @@ export interface LoadedWorldState {
   conversations: ConversationRecord[];
   promises: PromiseRecord[];
   messages: TownMessage[];
+  extras: WorldExtras;
 }
 
 interface StoredProfile {
   avatarColor: string;
   emoji: string;
   gender?: AgentGender;
+  appearance?: AgentAppearance;
   bio: string;
   traits: string[];
   speechStyle?: string;
@@ -49,6 +67,8 @@ interface StoredProfile {
   mood?: MoodState;
   goal?: AgentGoal;
   dailyPlan?: DailyPlan | null;
+  coins?: number;
+  inventory?: InventoryItem[];
   homeId: string;
   schedule: ScheduleItem[];
 }
@@ -193,6 +213,7 @@ export class TownStorage {
     this.ensureColumn('conversations', 'retrieved_count', 'INTEGER');
     this.ensureColumn('conversations', 'tone', 'TEXT');
     this.ensureColumn('conversations', 'tone_reasons', 'TEXT');
+    this.ensureColumn('world_meta', 'extras_json', 'TEXT');
 
     // New tables are created above with IF NOT EXISTS, so old saves migrate
     // automatically without touching existing rows.
@@ -256,6 +277,7 @@ export class TownStorage {
         gender: normalizeGender(profile.gender, tpl?.gender ?? 'unspecified'),
         avatarColor: profile.avatarColor,
         emoji: profile.emoji,
+        appearance: normalizeAppearance(profile.appearance, tpl?.appearance ?? FALLBACK_APPEARANCE),
         bio: profile.bio,
         traits: profile.traits,
         speechStyle: profile.speechStyle || tpl?.speechStyle || '自然亲切、贴合职业身份',
@@ -265,6 +287,8 @@ export class TownStorage {
         mood: normalizeMood(profile.mood ?? tpl?.mood),
         goal: normalizeGoal(agentId, profile.goal, tpl?.goal),
         dailyPlan: normalizeDailyPlan(profile.dailyPlan),
+        coins: normalizeCoins(profile.coins, tpl?.coins ?? DEFAULT_COINS),
+        inventory: normalizeInventory(profile.inventory, agentId),
         homeId: profile.homeId,
         schedule: Array.isArray(profile.schedule) ? profile.schedule : (tpl?.schedule ?? []),
         x: Number(row.x),
@@ -338,12 +362,29 @@ export class TownStorage {
       llmConfig = null;
     }
 
+    let extras: WorldExtras = {};
+    if (metaRow.extras_json) {
+      try {
+        const parsed = JSON.parse(String(metaRow.extras_json)) as WorldExtras;
+        if (parsed && typeof parsed === 'object') {
+          extras = {
+            weather: normalizeWeatherState(parsed.weather, Number(metaRow.day) || 1),
+            visitor: parsed.visitor,
+            newspapers: Array.isArray(parsed.newspapers) ? parsed.newspapers : [],
+            recentGifts: Array.isArray(parsed.recentGifts) ? parsed.recentGifts : [],
+          };
+        }
+      } catch {
+        extras = {};
+      }
+    }
+
     this.markSavedNow();
 
     return {
       tick: Number(metaRow.tick),
       day: Number(metaRow.day),
-      minuteOfDay: Number(metaRow.minute_of_day),
+      minuteOfDay: Number(metaRow.minuteOfDay ?? metaRow.minute_of_day),
       speed: Number(metaRow.speed),
       paused: Boolean(metaRow.paused),
       llmConfig,
@@ -352,6 +393,7 @@ export class TownStorage {
       conversations,
       promises,
       messages,
+      extras,
     };
   }
 
@@ -491,6 +533,7 @@ export class TownStorage {
     paused: boolean;
     llmConfig: LLMConfig;
     agents: AgentState[];
+    extras?: WorldExtras;
   }): void {
     const nowIso = new Date().toISOString();
 
@@ -498,8 +541,8 @@ export class TownStorage {
     try {
       this.db
         .prepare(
-          `INSERT INTO world_meta (id, tick, day, minute_of_day, speed, paused, llm_config_json, updated_at)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO world_meta (id, tick, day, minute_of_day, speed, paused, llm_config_json, extras_json, updated_at)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              tick = excluded.tick,
              day = excluded.day,
@@ -507,6 +550,7 @@ export class TownStorage {
              speed = excluded.speed,
              paused = excluded.paused,
              llm_config_json = excluded.llm_config_json,
+             extras_json = excluded.extras_json,
              updated_at = excluded.updated_at`
         )
         .run(
@@ -516,6 +560,7 @@ export class TownStorage {
           params.speed,
           params.paused ? 1 : 0,
           JSON.stringify(params.llmConfig),
+          params.extras ? JSON.stringify(params.extras) : null,
           nowIso
         );
 
@@ -555,6 +600,7 @@ export class TownStorage {
           avatarColor: a.avatarColor,
           emoji: a.emoji,
           gender: normalizeGender(a.gender),
+          appearance: normalizeAppearance(a.appearance),
           bio: a.bio,
           traits: a.traits,
           speechStyle: a.speechStyle,
@@ -564,6 +610,8 @@ export class TownStorage {
           mood: a.mood,
           goal: a.goal,
           dailyPlan: a.dailyPlan,
+          coins: normalizeCoins(a.coins),
+          inventory: normalizeInventory(a.inventory),
           homeId: a.homeId,
           schedule: a.schedule,
         };

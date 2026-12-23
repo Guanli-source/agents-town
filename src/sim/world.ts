@@ -1,4 +1,28 @@
-import { clampMoodValue, createInitialAgents, createInitialRelationships } from './agents.js';
+import {
+  clampMoodValue,
+  createInitialAgents,
+  createInitialRelationships,
+  DEFAULT_MOOD,
+  normalizeGender,
+  normalizeGoal,
+} from './agents.js';
+import {
+  buildScheduleFromPreset,
+  FALLBACK_APPEARANCE,
+  MAX_RESIDENTS,
+  normalizeAppearance,
+} from './appearance.js';
+import {
+  createInitialInventory,
+  createInventoryItem,
+  DEFAULT_COINS,
+  findCatalogItem,
+  MAX_INVENTORY_SIZE,
+  normalizeCoins,
+  normalizeInventory,
+  pickShopItemAtPlace,
+  VISITOR_DEFAULT_COINS,
+} from './economy.js';
 import {
   buildPlanAdjustmentAction,
   buildPromiseMessageActions,
@@ -10,7 +34,13 @@ import {
   recordMessageKnowledge,
 } from './gossip.js';
 import { DialogueActionDraft, DialogueResult, SerialLLMQueue } from './llmQueue.js';
-import { buildTownMap, findPath, findPlaceAt, TownMap } from './map.js';
+import { buildTownMap, findPath, findPlaceAt, isWalkable, TownMap } from './map.js';
+import {
+  createWeatherState,
+  generateDailyNewspaper,
+  normalizeWeatherState,
+  pickNextWeather,
+} from './newspaper.js';
 import {
   applyMessageToPlan,
   applyPromiseToPlan,
@@ -30,7 +60,10 @@ import {
   AgentState,
   ClientCommand,
   ConversationRecord,
+  CreateResidentPayload,
+  DailyNewspaper,
   DialogueTone,
+  GiftEventRecord,
   MemoryEntry,
   MemoryType,
   MessageVia,
@@ -40,6 +73,8 @@ import {
   RelationshipEdge,
   ScheduleItem,
   TownMessage,
+  VisitorState,
+  WeatherState,
   WorldSnapshot,
 } from './types.js';
 
@@ -97,6 +132,10 @@ export class TownWorld {
   private conversations: ConversationRecord[] = [];
   private promises: PromiseRecord[] = [];
   private messages: TownMessage[] = [];
+  private weather: WeatherState = createWeatherState('sunny', 1);
+  private visitor: VisitorState = this.createDefaultVisitor();
+  private newspapers: DailyNewspaper[] = [];
+  private recentGifts: GiftEventRecord[] = [];
   private activePlaybacks = new Map<string, ActiveDialoguePlayback>();
   private reflectingAgentIds = new Set<string>();
   private planningAgentIds = new Set<string>();
@@ -142,6 +181,14 @@ export class TownWorld {
       this.conversations = loaded.conversations;
       this.promises = loaded.promises ?? [];
       this.messages = loaded.messages ?? [];
+      this.weather = normalizeWeatherState(loaded.extras?.weather, this.day);
+      this.visitor = this.normalizeVisitorState(loaded.extras?.visitor);
+      this.newspapers = Array.isArray(loaded.extras?.newspapers)
+        ? loaded.extras.newspapers.slice(0, 14)
+        : [];
+      this.recentGifts = Array.isArray(loaded.extras?.recentGifts)
+        ? loaded.extras.recentGifts.slice(0, 40)
+        : [];
       this.initPromisePresenceFromLoadedState();
 
       if (loaded.relationships.length > 0) {
@@ -204,6 +251,10 @@ export class TownWorld {
     this.conversations = [];
     this.promises = [];
     this.messages = [];
+    this.weather = createWeatherState('sunny', 1);
+    this.visitor = this.createDefaultVisitor();
+    this.newspapers = [];
+    this.recentGifts = [];
     this.agents = createInitialAgents(this.map.places);
     this.relationships = createInitialRelationships(this.agents);
     for (const agent of this.agents) {
@@ -235,6 +286,17 @@ export class TownWorld {
       paused: this.paused,
       llmConfig: this.llmQueue.getConfig(),
       agents: this.agents,
+      extras: {
+        weather: this.weather,
+        visitor: {
+          ...this.visitor,
+          chattingWithId: null,
+          bubbleText: null,
+          bubbleExpiresAtTick: 0,
+        },
+        newspapers: this.newspapers.slice(0, 14),
+        recentGifts: this.recentGifts.slice(0, 40),
+      },
     });
   }
 
@@ -352,6 +414,115 @@ export class TownWorld {
         this.handleInjectMessage(cmd);
         break;
       }
+      case 'create_resident': {
+        this.handleCreateResident(cmd.resident);
+        break;
+      }
+      case 'update_agent_appearance': {
+        const agent = this.agents.find((a) => a.id === cmd.agentId);
+        if (!agent) break;
+        agent.appearance = normalizeAppearance(cmd.appearance, agent.appearance);
+        if (typeof cmd.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(cmd.avatarColor.trim())) {
+          agent.avatarColor = cmd.avatarColor.trim();
+        } else {
+          agent.avatarColor = agent.appearance.outfitColor;
+        }
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'set_weather': {
+        this.weather = createWeatherState(cmd.weather, this.day);
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'spawn_visitor': {
+        const name = String(cmd.name ?? '').trim().slice(0, 16) || '旅人访客';
+        this.visitor.active = true;
+        this.visitor.name = name;
+        this.visitor.appearance = normalizeAppearance(cmd.appearance, this.visitor.appearance);
+        if (!isWalkable(this.map.tiles, this.visitor.x, this.visitor.y)) {
+          this.visitor.x = 12;
+          this.visitor.y = 9;
+          this.visitor.targetX = 12;
+          this.visitor.targetY = 9;
+        }
+        this.visitor.currentPlaceId = findPlaceAt(this.map.places, this.visitor.x, this.visitor.y)?.id ?? null;
+        this.visitor.bubbleText = `大家好，我是来小镇逛逛的${name}！`;
+        this.visitor.bubbleExpiresAtTick = this.tickCount + 8;
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'update_visitor_profile': {
+        if (typeof cmd.name === 'string' && cmd.name.trim()) {
+          this.visitor.name = cmd.name.trim().slice(0, 16);
+        }
+        if (cmd.appearance) {
+          this.visitor.appearance = normalizeAppearance(cmd.appearance, this.visitor.appearance);
+        }
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'despawn_visitor': {
+        this.visitor.active = false;
+        this.visitor.path = [];
+        this.visitor.chattingWithId = null;
+        this.visitor.bubbleText = null;
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'move_visitor': {
+        if (!this.visitor.active) break;
+        const gx = Math.round(cmd.x);
+        const gy = Math.round(cmd.y);
+        if (!isWalkable(this.map.tiles, gx, gy)) break;
+        this.visitor.targetX = gx;
+        this.visitor.targetY = gy;
+        this.visitor.path = findPath(this.map.tiles, { x: this.visitor.x, y: this.visitor.y }, { x: gx, y: gy });
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'step_visitor': {
+        if (!this.visitor.active) break;
+        const nx = this.visitor.x + Math.sign(cmd.dx);
+        const ny = this.visitor.y + Math.sign(cmd.dy);
+        if (!isWalkable(this.map.tiles, nx, ny)) break;
+        this.visitor.x = nx;
+        this.visitor.y = ny;
+        this.visitor.targetX = nx;
+        this.visitor.targetY = ny;
+        this.visitor.path = [];
+        this.visitor.currentPlaceId = findPlaceAt(this.map.places, nx, ny)?.id ?? null;
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'visitor_buy_item': {
+        if (!this.visitor.active) break;
+        const cat = findCatalogItem(cmd.itemId);
+        if (!cat) break;
+        if (this.visitor.coins < cat.price || this.visitor.inventory.length >= MAX_INVENTORY_SIZE) break;
+        this.visitor.coins -= cat.price;
+        this.visitor.inventory.push(createInventoryItem(cat, 'shop'));
+        this.visitor.bubbleText = `买了一件 ${cat.emoji}${cat.name}`;
+        this.visitor.bubbleExpiresAtTick = this.tickCount + 6;
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
+      case 'visitor_chat': {
+        this.handleVisitorChat(cmd);
+        break;
+      }
+      case 'generate_newspaper': {
+        this.publishNewspaper(this.day);
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+        break;
+      }
       case 'update_llm_config': {
         await this.llmQueue.updateConfig(cmd.config);
         this.ensureTodayPlans();
@@ -397,6 +568,10 @@ export class TownWorld {
       promises: this.promises.slice(0, MAX_PROMISES_IN_MEMORY),
       messages: this.messages.slice(0, MAX_MESSAGES_IN_SNAPSHOT),
       planningAgentIds: [...this.planningAgentIds],
+      weather: this.weather,
+      visitor: this.visitor,
+      newspapers: this.newspapers.slice(0, 14),
+      recentGifts: this.recentGifts.slice(0, 20),
       llmStatus: this.llmQueue.getStatus(),
       llmConfig: this.llmQueue.getConfig(),
       persistence: this.storage.getStats(),
@@ -409,6 +584,11 @@ export class TownWorld {
     if (this.minuteOfDay >= 1440) {
       this.minuteOfDay = 0;
       this.day += 1;
+      this.weather = createWeatherState(pickNextWeather(this.weather.type), this.day);
+    }
+
+    if (this.minuteOfDay === 6 * 60 && this.day > 1) {
+      this.publishNewspaper(this.day - 1);
     }
 
     for (const agent of this.agents) {
@@ -416,7 +596,11 @@ export class TownWorld {
         agent.bubbleText = null;
       }
     }
+    if (this.visitor.bubbleText && this.tickCount >= this.visitor.bubbleExpiresAtTick) {
+      this.visitor.bubbleText = null;
+    }
 
+    this.stepVisitorMovement();
     this.stepConversations();
     for (const agent of this.agents) this.updateMood(agent);
 
@@ -424,6 +608,10 @@ export class TownWorld {
       if (agent.status === 'conversing' || agent.status === 'reflecting') continue;
       this.assignRoutineGoal(agent, false);
       this.stepAgentMovement(agent);
+    }
+
+    if (this.tickCount % 18 === 0) {
+      this.stepEconomyAndGifts();
     }
 
     this.deliverPostMessages();
@@ -1190,6 +1378,18 @@ export class TownWorld {
       }
     }
 
+    // Rain shelter: redirect outdoor park routines indoors to cafe or library
+    if (
+      this.weather.type === 'rainy' &&
+      desiredPlaceId === 'park' &&
+      !agent.overrideGoal &&
+      !duePromise
+    ) {
+      desiredPlaceId = agent.id.charCodeAt(0) % 2 === 0 ? 'cafe' : 'library';
+      desiredActivity = desiredPlaceId === 'cafe' ? '外面下着雨，改去咖啡馆避雨小憩' : '外面下着雨，改去图书馆躲雨看书';
+      desiredEmoji = '☔';
+    }
+
     agent.currentActivity = desiredActivity;
     agent.activityEmoji = desiredEmoji;
 
@@ -1729,6 +1929,471 @@ export class TownWorld {
     else tone = 'clash';
 
     return { tone, reasons, tension };
+  }
+
+  private handleCreateResident(payload: CreateResidentPayload): void {
+    if (!payload || typeof payload !== 'object') return;
+    if (this.agents.length >= MAX_RESIDENTS) return;
+
+    const name = String(payload.name ?? '').trim().slice(0, 16);
+    if (!name) return;
+
+    const role = String(payload.role ?? '').trim().slice(0, 24) || '小镇新居民';
+    const bio =
+      String(payload.bio ?? '').trim().slice(0, 160) ||
+      `刚搬进小镇的${role}，对这里的街道和邻居充满好奇。`;
+    const speechStyle =
+      String(payload.speechStyle ?? '').trim().slice(0, 80) || '自然随和，带着一点初来乍到的新鲜感';
+    const flaw =
+      String(payload.flaw ?? '').trim().slice(0, 80) || '刚搬来还不熟悉门道，偶尔有点小迷糊';
+
+    const rawTraits = Array.isArray(payload.traits)
+      ? payload.traits.map((t) => String(t).trim()).filter(Boolean).slice(0, 5)
+      : [];
+    const traits = rawTraits.length > 0 ? rawTraits : ['好奇心强', '友善随和'];
+
+    const homes = this.map.places.filter((p) => p.category === 'home');
+    const home =
+      homes.find((p) => p.id === payload.homeId) ?? homes[0] ?? this.map.places[0];
+
+    const appearance = normalizeAppearance(payload.appearance, FALLBACK_APPEARANCE);
+    const gender = normalizeGender(payload.gender, 'unspecified');
+    const { schedule, workPlaceIds, defaultEmoji } = buildScheduleFromPreset(
+      payload.schedulePresetId,
+      home.id,
+      role
+    );
+    const emoji = String(payload.emoji ?? '').trim().slice(0, 4) || defaultEmoji;
+
+    const id = `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const spot = home.spots[this.agents.length % home.spots.length] ?? { x: home.bounds.x + 1, y: home.bounds.y + 1 };
+    const nowTime = this.formatTime(this.minuteOfDay);
+
+    const goal = normalizeGoal(
+      id,
+      {
+        id: `goal-${id}`,
+        title: String(payload.goalTitle ?? '').trim().slice(0, 48),
+        detail: String(payload.goalDetail ?? '').trim().slice(0, 160),
+      },
+      null
+    );
+
+    const newAgent: AgentState = {
+      id,
+      name,
+      role,
+      gender,
+      avatarColor: appearance.outfitColor,
+      emoji,
+      appearance,
+      bio,
+      traits,
+      speechStyle,
+      flaw,
+      workPlaceIds,
+      interruptSensitivity: 0.5,
+      mood: { ...DEFAULT_MOOD },
+      homeId: home.id,
+      x: spot.x,
+      y: spot.y,
+      targetX: spot.x,
+      targetY: spot.y,
+      path: [],
+      currentPlaceId: home.id,
+      targetPlaceId: home.id,
+      status: 'idle',
+      currentActivity: `刚搬进${home.name}，正在收拾行李`,
+      activityEmoji: emoji,
+      bubbleText: `大家好，我是新搬来的${name}！`,
+      bubbleExpiresAtTick: this.tickCount + 8,
+      conversationId: null,
+      socialCooldownUntilTick: 0,
+      lastReflectionDay: 0,
+      overrideGoal: null,
+      goal,
+      dailyPlan: null,
+      coins: DEFAULT_COINS,
+      inventory: createInitialInventory(id),
+      schedule,
+      memories: [
+        {
+          id: `m-join-${id}`,
+          day: this.day,
+          timeStr: nowTime,
+          type: 'schedule',
+          importance: 7,
+          content: `今天搬进了${home.name}，成为小镇的新居民。想早点认识大家，实现“${goal.title}”。`,
+        },
+      ],
+    };
+
+    const existingAgents = [...this.agents];
+    this.agents.push(newAgent);
+
+    const newEdges: RelationshipEdge[] = [];
+    for (const other of existingAgents) {
+      const e1: RelationshipEdge = {
+        fromId: newAgent.id,
+        toId: other.id,
+        fromName: newAgent.name,
+        toName: other.name,
+        affinity: 52,
+        relationLabel: '新邻居',
+        impression: `小镇里的${other.role}，期待早点熟络起来`,
+        interactionCount: 0,
+        lastDelta: 0,
+        updatedTimeStr: nowTime,
+      };
+      const e2: RelationshipEdge = {
+        fromId: other.id,
+        toId: newAgent.id,
+        fromName: other.name,
+        toName: newAgent.name,
+        affinity: 52,
+        relationLabel: '新搬来的邻居',
+        impression: `刚搬进${home.name}的${newAgent.role}，看着挺好相处`,
+        interactionCount: 0,
+        lastDelta: 0,
+        updatedTimeStr: nowTime,
+      };
+      this.relationships.push(e1, e2);
+      newEdges.push(e1, e2);
+    }
+
+    this.assignRoutineGoal(newAgent, true);
+    this.saveCheckpoint();
+    if (newEdges.length > 0) {
+      this.storage.saveRelationships(newEdges);
+    }
+    this.ensureTodayPlans();
+    this.onUpdate(this.getSnapshot());
+  }
+
+  private createDefaultVisitor(): VisitorState {
+    return {
+      active: false,
+      name: '旅人访客',
+      appearance: {
+        skinTone: '#f6d0b1',
+        hairStyle: 'short',
+        hairColor: '#4a2e1f',
+        eyeStyle: 'round',
+        outfitStyle: 'jacket',
+        outfitColor: '#0ea5e9',
+        accessory: 'scarf',
+      },
+      x: 12,
+      y: 9,
+      targetX: 12,
+      targetY: 9,
+      path: [],
+      currentPlaceId: 'park',
+      coins: VISITOR_DEFAULT_COINS,
+      inventory: [
+        createInventoryItem(findCatalogItem('cinnamon_roll')!, 'initial'),
+        createInventoryItem(findCatalogItem('ginkgo_bouquet')!, 'initial'),
+      ],
+      bubbleText: null,
+      bubbleExpiresAtTick: 0,
+      affinities: {},
+      chats: {},
+      chattingWithId: null,
+    };
+  }
+
+  private normalizeVisitorState(raw?: Partial<VisitorState> | null): VisitorState {
+    const base = this.createDefaultVisitor();
+    if (!raw || typeof raw !== 'object') return base;
+    const x = Number.isFinite(Number(raw.x)) && isWalkable(this.map.tiles, Number(raw.x), Number(raw.y)) ? Number(raw.x) : base.x;
+    const y = Number.isFinite(Number(raw.y)) && isWalkable(this.map.tiles, x, Number(raw.y)) ? Number(raw.y) : base.y;
+    const affinities: Record<string, number> = {};
+    if (raw.affinities && typeof raw.affinities === 'object') {
+      for (const [k, v] of Object.entries(raw.affinities)) {
+        if (Number.isFinite(Number(v))) affinities[k] = Math.max(0, Math.min(100, Math.round(Number(v))));
+      }
+    }
+    const chats: VisitorState['chats'] = {};
+    if (raw.chats && typeof raw.chats === 'object') {
+      for (const [k, list] of Object.entries(raw.chats)) {
+        if (Array.isArray(list)) chats[k] = list.slice(-24);
+      }
+    }
+    return {
+      ...base,
+      active: Boolean(raw.active),
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 16) : base.name,
+      appearance: normalizeAppearance(raw.appearance, base.appearance),
+      x,
+      y,
+      targetX: x,
+      targetY: y,
+      path: [],
+      currentPlaceId: findPlaceAt(this.map.places, x, y)?.id ?? null,
+      coins: normalizeCoins(raw.coins, VISITOR_DEFAULT_COINS),
+      inventory: Array.isArray(raw.inventory) ? normalizeInventory(raw.inventory) : base.inventory,
+      affinities,
+      chats,
+      chattingWithId: null,
+    };
+  }
+
+  private stepVisitorMovement(): void {
+    if (!this.visitor.active || this.visitor.path.length === 0) return;
+    const next = this.visitor.path.shift()!;
+    this.visitor.x = next.x;
+    this.visitor.y = next.y;
+    this.visitor.currentPlaceId = findPlaceAt(this.map.places, next.x, next.y)?.id ?? null;
+  }
+
+  private stepEconomyAndGifts(): void {
+    const timeStr = this.formatTime(this.minuteOfDay);
+
+    for (const agent of this.agents) {
+      if (agent.status === 'resting') continue;
+
+      // 1. Working at workplace earns a small amount of coins
+      if (
+        agent.status === 'working' &&
+        agent.currentPlaceId &&
+        agent.workPlaceIds.includes(agent.currentPlaceId)
+      ) {
+        agent.coins = normalizeCoins(agent.coins + 4);
+      }
+
+      // 2. Visiting a shop/cafe/bistro/library/studio may buy a specialty item
+      if (
+        agent.status === 'working' &&
+        agent.currentPlaceId &&
+        agent.inventory.length < MAX_INVENTORY_SIZE &&
+        Math.random() < 0.16
+      ) {
+        const shopItem = pickShopItemAtPlace(agent.currentPlaceId);
+        if (shopItem && agent.coins >= shopItem.price) {
+          agent.coins -= shopItem.price;
+          agent.inventory.push(createInventoryItem(shopItem, 'shop'));
+          const place = this.map.places.find((p) => p.id === agent.currentPlaceId);
+          this.addMemory(
+            agent,
+            'schedule',
+            4,
+            `在${place?.name || '小镇'}花了 ${shopItem.price} 🪙 买了一件${shopItem.emoji}${shopItem.name}。`
+          );
+        }
+      }
+    }
+
+    // 3. Occasional resident-to-resident gifting when two friends share a place
+    if (Math.random() < 0.22) {
+      const candidates = this.agents.filter(
+        (a) =>
+          a.status !== 'resting' &&
+          a.status !== 'conversing' &&
+          a.status !== 'reflecting' &&
+          a.currentPlaceId &&
+          a.inventory.length > 0
+      );
+      for (const giver of candidates) {
+        const receiver = this.agents.find(
+          (b) =>
+            b.id !== giver.id &&
+            b.currentPlaceId === giver.currentPlaceId &&
+            b.status !== 'resting' &&
+            b.status !== 'reflecting' &&
+            b.inventory.length < MAX_INVENTORY_SIZE
+        );
+        if (!receiver) continue;
+
+        const item = giver.inventory.pop()!;
+        const gifted = { ...item, source: 'gift' as const, fromName: giver.name };
+        receiver.inventory.push(gifted);
+
+        const affinityBonus = 4;
+        const relGR = this.getOrInitRelationship(giver, receiver);
+        const relRG = this.getOrInitRelationship(receiver, giver);
+        relGR.affinity = Math.min(100, relGR.affinity + affinityBonus);
+        relRG.affinity = Math.min(100, relRG.affinity + affinityBonus);
+        relGR.lastDelta = affinityBonus;
+        relRG.lastDelta = affinityBonus;
+        relGR.updatedTimeStr = timeStr;
+        relRG.updatedTimeStr = timeStr;
+        relRG.impression = `送了我${item.emoji}${item.name}，特别贴心`;
+        this.storage.saveRelationships([relGR, relRG]);
+
+        giver.mood.happiness = clampMoodValue(giver.mood.happiness + 4);
+        receiver.mood.happiness = clampMoodValue(receiver.mood.happiness + 6);
+        giver.bubbleText = `🎁 送给${receiver.name}一份${item.emoji}${item.name}`;
+        giver.bubbleExpiresAtTick = this.tickCount + 8;
+        receiver.bubbleText = `谢谢${giver.name}的${item.emoji}${item.name}！`;
+        receiver.bubbleExpiresAtTick = this.tickCount + 8;
+
+        this.addMemory(
+          giver,
+          'conversation',
+          6,
+          `把随身带着的${item.emoji}${item.name}送给了${receiver.name}，对方很开心。`,
+          receiver.name
+        );
+        this.addMemory(
+          receiver,
+          'conversation',
+          7,
+          `收到了${giver.name}送的${item.emoji}${item.name}，觉得心里暖暖的。`,
+          giver.name
+        );
+
+        this.recentGifts.unshift({
+          id: `gift_${this.day}_${this.tickCount}_${Math.random().toString(36).slice(2, 5)}`,
+          day: this.day,
+          timeStr,
+          fromId: giver.id,
+          fromName: giver.name,
+          toId: receiver.id,
+          toName: receiver.name,
+          itemName: item.name,
+          itemEmoji: item.emoji,
+          affinityBonus,
+        });
+        if (this.recentGifts.length > 40) this.recentGifts.length = 40;
+        break;
+      }
+    }
+  }
+
+  private handleVisitorChat(cmd: Extract<ClientCommand, { type: 'visitor_chat' }>): void {
+    if (!this.visitor.active) return;
+    const agent = this.agents.find((a) => a.id === cmd.agentId);
+    if (!agent) return;
+    const text = String(cmd.text ?? '').trim().slice(0, 180);
+    if (!text) return;
+
+    const timeStr = this.formatTime(this.minuteOfDay);
+    const place = this.map.places.find((p) => p.id === agent.currentPlaceId);
+    const placeName = place?.name ?? '小镇街道';
+
+    // Handle optional gift from visitor inventory
+    let giftItemName: string | undefined;
+    if (cmd.giftItemId) {
+      const idx = this.visitor.inventory.findIndex((i) => i.id === cmd.giftItemId);
+      if (idx >= 0) {
+        const [item] = this.visitor.inventory.splice(idx, 1);
+        giftItemName = `${item.emoji}${item.name}`;
+        if (agent.inventory.length < MAX_INVENTORY_SIZE) {
+          agent.inventory.push({ ...item, source: 'gift', fromName: this.visitor.name });
+        }
+        this.recentGifts.unshift({
+          id: `gift_v_${this.day}_${this.tickCount}_${Math.random().toString(36).slice(2, 5)}`,
+          day: this.day,
+          timeStr,
+          fromId: 'visitor',
+          fromName: this.visitor.name,
+          toId: agent.id,
+          toName: agent.name,
+          itemName: item.name,
+          itemEmoji: item.emoji,
+          affinityBonus: 6,
+        });
+        if (this.recentGifts.length > 40) this.recentGifts.length = 40;
+      }
+    }
+
+    // Optionally seed the visitor's message as a whisper rumor so the resident can spread it!
+    if (cmd.spreadAsRumor) {
+      this.handleInjectMessage({
+        type: 'inject_message',
+        title: truncateText(text, 16),
+        content: `访客${this.visitor.name}悄悄说：${text}`,
+        kind: 'rumor',
+        mode: 'whisper',
+        targetAgentId: agent.id,
+        importance: 7,
+      });
+    }
+
+    const history = (this.visitor.chats[agent.id] ??= []);
+    history.push({
+      id: `vmsg_${Date.now().toString(36)}_u`,
+      day: this.day,
+      timeStr,
+      sender: 'visitor',
+      senderName: this.visitor.name,
+      text,
+      giftItemName,
+    });
+    if (history.length > 24) history.splice(0, history.length - 24);
+
+    this.visitor.chattingWithId = agent.id;
+    this.visitor.bubbleText = truncateText(text, 28);
+    this.visitor.bubbleExpiresAtTick = this.tickCount + 8;
+    this.onUpdate(this.getSnapshot());
+
+    const epoch = this.worldEpoch;
+    const currentAffinity = this.visitor.affinities[agent.id] ?? 55;
+    const visitorName = this.visitor.name;
+
+    void this.llmQueue
+      .enqueueVisitorReply({
+        agent,
+        visitorName,
+        visitorText: text,
+        affinity: currentAffinity,
+        recentMemories: agent.memories.slice(0, 6),
+        recentChatHistory: history.slice(-6).map((m) => ({ sender: m.sender, text: m.text })),
+        placeName,
+        timeStr,
+        weatherLabel: this.weather.label,
+        giftItemName,
+      })
+      .then((res) => {
+        if (epoch !== this.worldEpoch) return;
+        const target = this.agents.find((a) => a.id === agent.id);
+        if (!target) return;
+
+        const replyTime = this.formatTime(this.minuteOfDay);
+        const list = (this.visitor.chats[target.id] ??= []);
+        list.push({
+          id: `vmsg_${Date.now().toString(36)}_a`,
+          day: this.day,
+          timeStr: replyTime,
+          sender: 'agent',
+          senderName: target.name,
+          text: res.reply,
+        });
+        if (list.length > 24) list.splice(0, list.length - 24);
+
+        const nextAffinity = Math.max(0, Math.min(100, currentAffinity + res.affinityDelta));
+        this.visitor.affinities[target.id] = nextAffinity;
+        if (this.visitor.chattingWithId === target.id) {
+          this.visitor.chattingWithId = null;
+        }
+
+        target.mood.social = clampMoodValue(target.mood.social + 10);
+        target.mood.happiness = clampMoodValue(target.mood.happiness + (giftItemName ? 6 : 3));
+        target.bubbleText = truncateText(res.reply, 32);
+        target.bubbleExpiresAtTick = this.tickCount + 10;
+
+        this.addMemory(target, 'conversation', giftItemName ? 8 : 7, res.memorySummary, visitorName);
+        this.saveCheckpoint();
+        this.onUpdate(this.getSnapshot());
+      });
+  }
+
+  private publishNewspaper(reportDay: number): DailyNewspaper {
+    const issue = generateDailyNewspaper({
+      reportDay,
+      publishedDay: this.day,
+      publishedTimeStr: this.formatTime(this.minuteOfDay),
+      weather: this.weather,
+      agents: this.agents,
+      conversations: this.conversations,
+      relationships: this.relationships,
+      promises: this.promises,
+      messages: this.messages,
+      gifts: this.recentGifts,
+    });
+    // Replace existing issue for the same reportDay if refreshed
+    this.newspapers = [issue, ...this.newspapers.filter((n) => n.day !== reportDay)].slice(0, 14);
+    return issue;
   }
 
   private formatTime(minuteOfDay: number): string {

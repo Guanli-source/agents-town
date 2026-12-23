@@ -1,4 +1,10 @@
 import {
+  DEFAULT_RESIDENT_APPEARANCES,
+  FALLBACK_APPEARANCE,
+  normalizeAppearance,
+} from './appearance.js';
+import { createInitialInventory, DEFAULT_COINS } from './economy.js';
+import {
   AgentGender,
   AgentGoal,
   AgentState,
@@ -161,6 +167,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       | 'overrideGoal'
       | 'mood'
       | 'dailyPlan'
+      | 'appearance'
+      | 'coins'
+      | 'inventory'
     >
   > = [
     {
@@ -406,6 +415,7 @@ export function createInitialAgents(places: Place[]): AgentState[] {
     const homeSpot = spotOf(cfg.homeId, index);
     return {
       ...cfg,
+      appearance: normalizeAppearance(DEFAULT_RESIDENT_APPEARANCES[cfg.id], FALLBACK_APPEARANCE),
       x: homeSpot.x,
       y: homeSpot.y,
       targetX: homeSpot.x,
@@ -424,6 +434,8 @@ export function createInitialAgents(places: Place[]): AgentState[] {
       mood: { ...DEFAULT_MOOD },
       overrideGoal: null,
       dailyPlan: null,
+      coins: DEFAULT_COINS,
+      inventory: createInitialInventory(cfg.id),
     };
   });
 }
