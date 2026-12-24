@@ -80,6 +80,7 @@ wss.on('connection', (ws) => {
 
 async function bootstrap() {
   await world.start();
+  world.ensureCraftsmanResident();
   const snap = world.getSnapshot();
   const status = snap.llmStatus;
   server.listen(PORT, () => {

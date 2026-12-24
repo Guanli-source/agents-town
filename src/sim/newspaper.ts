@@ -6,38 +6,94 @@ import {
   NewspaperHighlight,
   PromiseRecord,
   RelationshipEdge,
+  SeasonState,
+  SeasonType,
   TownMessage,
   WeatherState,
   WeatherType,
 } from './types.js';
 
-export const WEATHER_META: Record<WeatherType, { label: string; icon: string; description: string }> = {
-  sunny: {
-    label: '晴朗微风',
-    icon: '☀️',
-    description: '阳光洒满银杏广场，适合散步写生和偶遇聊天',
+export const DAYS_PER_SEASON = 7;
+export const SEASON_ORDER: SeasonType[] = ['spring', 'summer', 'autumn', 'winter'];
+
+export const SEASON_META: Record<SeasonType, { label: string; icon: string }> = {
+  spring: { label: '春', icon: '🌸' },
+  summer: { label: '夏', icon: '☀️' },
+  autumn: { label: '秋', icon: '🍂' },
+  winter: { label: '冬', icon: '❄️' },
+};
+
+/**
+ * Computes current season deterministically from `day` plus optional manual `seasonOffset`
+ * (0..3) so existing saves automatically map to a season with zero migration required.
+ */
+export function computeSeasonState(day: number, seasonOffset = 0): SeasonState {
+  const safeDay = Math.max(1, Math.floor(day || 1));
+  const zeroBased = safeDay - 1;
+  const rawIdx = Math.floor(zeroBased / DAYS_PER_SEASON) + Math.max(0, Math.floor(seasonOffset || 0));
+  const type = SEASON_ORDER[((rawIdx % 4) + 4) % 4];
+  const meta = SEASON_META[type];
+  return {
+    type,
+    label: meta.label,
+    icon: meta.icon,
+    dayInSeason: (zeroBased % DAYS_PER_SEASON) + 1,
+    daysPerSeason: DAYS_PER_SEASON,
+    year: Math.floor(zeroBased / (DAYS_PER_SEASON * 4)) + 1,
+  };
+}
+
+/** Season-specific weather flavor labels & descriptions. */
+export const SEASONAL_WEATHER_META: Record<
+  SeasonType,
+  Record<WeatherType, { label: string; icon: string; description: string }>
+> = {
+  spring: {
+    sunny: { label: '春和景明', icon: '☀️', description: '暖阳与微风拂过草地，适合写生和咖啡馆外摆' },
+    rainy: { label: '绵绵春雨', icon: '🌧️', description: '细雨润物，居民出门撑伞、户外活动自动改去室内避雨' },
+    breezy: { label: '落樱春风', icon: '🌸', description: '粉色花瓣随风飘落，整个小镇洋溢着明媚春意' },
+    snowy: { label: '倒春微雪', icon: '❄️', description: '罕见的春日细雪轻轻飘落' },
   },
-  rainy: {
-    label: '绵绵细雨',
-    icon: '🌧️',
-    description: '居民出门会撑起小伞，户外活动自动改去咖啡馆或图书馆避雨',
+  summer: {
+    sunny: { label: '晴朗烈日', icon: '☀️', description: '盛夏白昼漫长，冰美式与广场树荫最受欢迎' },
+    rainy: { label: '夏日阵雨', icon: '🌧️', description: '阵雨带来清凉，居民自动撑伞并躲进咖啡馆或图书馆' },
+    breezy: { label: '清爽夏风', icon: '🍃', description: '凉风穿堂而过，吹散盛夏暑气，适合傍晚散步' },
+    snowy: { label: '奇异夏雪', icon: '❄️', description: '罕见的清凉雪花飘过小镇' },
   },
-  breezy: {
-    label: '秋风落叶',
-    icon: '🍂',
-    description: '银杏叶随风飘落，整座小镇弥漫着烘焙与手冲的暖意',
+  autumn: {
+    sunny: { label: '秋高气爽', icon: '☀️', description: '金秋阳光正好，适合在银杏广场散步与聚会' },
+    rainy: { label: '秋雨微凉', icon: '🌧️', description: '秋雨淅沥，居民出门打伞、改去室内喝一杯热的' },
+    breezy: { label: '秋风落叶', icon: '🍂', description: '金黄银杏叶随风飞舞，烘焙与手冲香气格外迷人' },
+    snowy: { label: '初霜微雪', icon: '❄️', description: '深秋偶见零星雪花，提醒大家添衣保暖' },
   },
-  snowy: {
-    label: '初冬微雪',
-    icon: '❄️',
-    description: '细雪轻轻飘落，适合躲进咖啡馆和小酒馆喝一杯热的',
+  winter: {
+    sunny: { label: '冬日暖阳', icon: '☀️', description: '寒冬难得的晴朗暖阳，适合晒太阳与喝热汤' },
+    rainy: { label: '冬日冷雨', icon: '🌧️', description: '冷雨霏霏，居民撑伞赶路并早早躲进暖融融的室内' },
+    breezy: { label: '凛冽寒风', icon: '🌬️', description: '寒风吹过街巷，路灯与暖黄窗户早早点亮' },
+    snowy: { label: '冬日飘雪', icon: '❄️', description: '细雪静静覆满屋檐与广场，小酒馆和咖啡馆最温暖' },
   },
 };
 
-export function createWeatherState(type: WeatherType, day: number): WeatherState {
-  const meta = WEATHER_META[type] ?? WEATHER_META.sunny;
+export const WEATHER_META: Record<WeatherType, { label: string; icon: string; description: string }> =
+  SEASONAL_WEATHER_META.autumn;
+
+const SEASON_WEATHER_WEIGHTS: Record<SeasonType, Record<WeatherType, number>> = {
+  spring: { sunny: 40, rainy: 35, breezy: 25, snowy: 0 },
+  summer: { sunny: 55, rainy: 30, breezy: 15, snowy: 0 },
+  autumn: { sunny: 35, rainy: 20, breezy: 40, snowy: 5 },
+  winter: { sunny: 25, rainy: 10, breezy: 20, snowy: 45 },
+};
+
+export function createWeatherState(
+  type: WeatherType,
+  day: number,
+  season: SeasonType = 'autumn'
+): WeatherState {
+  const table = SEASONAL_WEATHER_META[season] ?? SEASONAL_WEATHER_META.autumn;
+  const safeType: WeatherType = type in table ? type : 'sunny';
+  const meta = table[safeType];
   return {
-    type: WEATHER_META[type] ? type : 'sunny',
+    type: safeType,
     label: meta.label,
     icon: meta.icon,
     description: meta.description,
@@ -45,27 +101,49 @@ export function createWeatherState(type: WeatherType, day: number): WeatherState
   };
 }
 
-export function normalizeWeatherState(raw: unknown, currentDay: number): WeatherState {
+export function normalizeWeatherState(
+  raw: unknown,
+  currentDay: number,
+  season: SeasonType = 'autumn'
+): WeatherState {
   if (raw && typeof raw === 'object') {
     const w = raw as Partial<WeatherState>;
     if (typeof w.type === 'string' && w.type in WEATHER_META) {
-      return createWeatherState(w.type as WeatherType, Number(w.changedDay) || currentDay);
+      return createWeatherState(w.type as WeatherType, Number(w.changedDay) || currentDay, season);
     }
   }
-  return createWeatherState('sunny', currentDay);
+  return createWeatherState('sunny', currentDay, season);
 }
 
-export function pickNextWeather(prev: WeatherType, rng: () => number = Math.random): WeatherType {
-  // Weighted transition so sunny/breezy feel natural and rainy/snowy appear regularly
-  const pool: WeatherType[] = ['sunny', 'sunny', 'breezy', 'breezy', 'rainy', 'rainy', 'snowy'];
-  const filtered = pool.filter((w) => w !== prev || rng() < 0.35);
-  return filtered[Math.floor(rng() * filtered.length) % filtered.length] ?? 'sunny';
+/**
+ * Picks next day's weather from the current season's probability matrix,
+ * adding gentle cross-day continuity (inertia) while strictly respecting 0% snow in spring/summer.
+ */
+export function pickNextWeather(
+  prev: WeatherType,
+  season: SeasonType = 'autumn',
+  rng: () => number = Math.random
+): WeatherType {
+  const weights = SEASON_WEATHER_WEIGHTS[season] ?? SEASON_WEATHER_WEIGHTS.autumn;
+  const entries = (Object.entries(weights) as Array<[WeatherType, number]>).filter(([, w]) => w > 0);
+  // Gentle continuity: 22% chance to keep previous weather if it's valid in this season
+  if ((weights[prev] ?? 0) > 0 && rng() < 0.22) {
+    return prev;
+  }
+  const total = entries.reduce((sum, [, w]) => sum + w, 0);
+  let r = rng() * total;
+  for (const [type, w] of entries) {
+    r -= w;
+    if (r <= 0) return type;
+  }
+  return entries[0]?.[0] ?? 'sunny';
 }
 
 export interface GenerateNewspaperParams {
   reportDay: number;
   publishedDay: number;
   publishedTimeStr: string;
+  season?: SeasonState;
   weather: WeatherState;
   agents: AgentState[];
   conversations: ConversationRecord[];
@@ -80,6 +158,7 @@ export function generateDailyNewspaper(params: GenerateNewspaperParams): DailyNe
     reportDay,
     publishedDay,
     publishedTimeStr,
+    season,
     weather,
     agents,
     conversations,
@@ -194,7 +273,8 @@ export function generateDailyNewspaper(params: GenerateNewspaperParams): DailyNe
   const headline =
     highlights[0]?.title ??
     `第 ${reportDay} 天小镇平稳运转，${agents.length} 位居民各忙各的`;
-  const subhead = `今日天气：${weather.icon} ${weather.label} · 共记录 ${dayConvs.length} 段对话、${dayGifts.length} 次送礼、${keptPromises.length} 次赴约`;
+  const seasonTag = season ? `${season.icon}${season.label}季 · ` : '';
+  const subhead = `${seasonTag}${weather.icon} ${weather.label} · 共记录 ${dayConvs.length} 段对话、${dayGifts.length} 次送礼、${keptPromises.length} 次赴约`;
 
   return {
     id: `news_day${reportDay}_${Date.now().toString(36)}`,

@@ -15,6 +15,7 @@
 
     <div class="clock-bar">
       <div class="clock-badge">
+        <button id="btnSeason" class="season-pill" type="button" title="当前季节（点击可切换春夏秋冬）">🌸 春</button>
         <span id="periodIcon">🌅</span>
         <span id="dayText">第 1 天</span>
         <strong id="timeText">08:00</strong>
@@ -33,6 +34,7 @@
       <button id="btnOpenNewspaper" class="news-top-btn" type="button" title="查看小镇日报">📰 日报</button>
       <button id="btnOpenCreator" class="creator-top-btn" type="button" title="捏一位新居民">✨ 捏人</button>
       <button id="btnOpenInject" class="inject-top-btn" type="button" title="投出活动/流言/突发消息">📣 投石</button>
+      <button id="btnToggleAudio" class="audio-toggle-btn active" type="button" title="背景音乐与音效已开启（点击静音）">🔊</button>
       <button id="btnOpenLLM" class="llm-pill" title="模型与存档设置">
         <span id="llmDot" class="status-dot fallback"></span>
         <span id="llmLabel">检测中...</span>
@@ -45,6 +47,33 @@
     <section class="map-stage">
       <div class="canvas-wrap">
         <canvas id="townCanvas" width="952" height="612"></canvas>
+        <div id="townMinimap" class="town-minimap" aria-label="小镇地图缩略图">
+          <div class="town-minimap-head">
+            <span class="town-minimap-title">🗺️ 小镇地图</span>
+            <span class="town-minimap-head-right">
+              <span id="townMinimapMeta" class="town-minimap-meta">28×18</span>
+              <button id="btnMinimapCollapse" class="town-minimap-collapse" type="button" title="收起小地图（M）" aria-label="收起小地图">－</button>
+            </span>
+          </div>
+          <div class="town-minimap-body">
+            <canvas id="townMinimapCanvas" width="416" height="170" role="img" aria-label="完整小镇地图，点击或拖动可移动镜头"></canvas>
+          </div>
+          <div class="town-minimap-foot">
+            <span><i class="town-minimap-dot visitor"></i>你</span>
+            <span><i class="town-minimap-dot agent"></i>居民</span>
+            <span><i class="town-minimap-viewbox"></i>当前视野</span>
+          </div>
+        </div>
+        <button id="btnMinimapExpand" class="town-minimap-expand minimap-hidden" type="button" title="展开小地图（M）" aria-label="展开小地图">🗺️</button>
+        <div class="map-zoom-controls" aria-label="地图镜头控制">
+          <button id="btnZoomIn" type="button" class="zoom-btn" title="放大（滚轮向上）">＋</button>
+          <span id="zoomReadout" class="zoom-readout">1.0x</span>
+          <button id="btnZoomOut" type="button" class="zoom-btn" title="缩小（滚轮向下）">－</button>
+          <button id="btnZoomReset" type="button" class="zoom-btn wide" title="回到全镇视角 (Esc)">⟲ 全镇</button>
+          <button id="btnFollowAgent" type="button" class="zoom-btn wide" title="镜头跟随当前选中居民">🎯 跟随</button>
+        </div>
+        <div id="roomDetailCard" class="room-detail-card hidden" aria-live="polite"></div>
+        <button id="visitorPromptBar" type="button" class="visitor-prompt-bar hidden" aria-live="polite"></button>
       </div>
       <div class="map-legend">
         <span class="legend-items">
@@ -53,39 +82,66 @@
           <i><b style="background:#c084fc"></b>反思</i>
           <i><b style="background:#64748b"></b>休息</i>
         </span>
-        <span id="mapLegendHint" class="legend-hint">点击角色查看档案 · 访客模式支持 WASD / 点击走动</span>
+        <span id="mapLegendHint" class="legend-hint">滚轮缩放 · 拖拽平移 · 双击房间看内部 · 点击小人看个人</span>
       </div>
     </section>
 
     <aside class="inspector">
-      <div id="agentStrip" class="agent-strip"></div>
-
-      <div class="tabs">
-        <button id="tabAgent" class="tab-btn active" type="button">档案</button>
-        <button id="tabPlan" class="tab-btn" type="button">计划</button>
-        <button id="tabRumors" class="tab-btn" type="button">传闻 <span id="messageCountBadge" class="badge">0</span></button>
-        <button id="tabRelations" class="tab-btn" type="button">关系</button>
-        <button id="tabRadio" class="tab-btn" type="button">电台 <span id="convCountBadge" class="badge">0</span></button>
+      <!-- 顶层域切换：小镇公共 vs 居民个人 -->
+      <div class="scope-switcher" role="tablist" aria-label="视图域切换">
+        <button id="btnScopePublic" type="button" class="scope-btn active">🏘️ 小镇公共</button>
+        <button id="btnScopePersonal" type="button" class="scope-btn">👤 居民个人 · <span id="scopeAgentName">林夏</span></button>
       </div>
 
-      <div id="panelAgent" class="tab-panel">
-        <div id="agentDetail"></div>
+      <!-- 域 1：小镇公共（纯全镇公共信息：电台 / 传闻 / 关系 / 建设） -->
+      <div id="publicScopeView" class="scope-view">
+        <div class="tabs public-tabs">
+          <button id="tabRadio" class="tab-btn active" type="button">电台 <span id="convCountBadge" class="badge">0</span></button>
+          <button id="tabRumors" class="tab-btn" type="button">传闻 <span id="messageCountBadge" class="badge">0</span></button>
+          <button id="tabRelations" class="tab-btn" type="button">关系</button>
+          <button id="tabBuild" class="tab-btn" type="button">建设 <span id="buildCountBadge" class="badge">0</span></button>
+        </div>
+
+        <div id="panelRadio" class="tab-panel">
+          <div id="radioFeed" class="radio-feed"></div>
+        </div>
+
+        <div id="panelRumors" class="tab-panel hidden">
+          <div id="rumorsView"></div>
+        </div>
+
+        <div id="panelRelations" class="tab-panel hidden">
+          <div id="relationsView"></div>
+        </div>
+
+        <div id="panelBuild" class="tab-panel hidden">
+          <div id="buildView"></div>
+        </div>
       </div>
 
-      <div id="panelPlan" class="tab-panel hidden">
-        <div id="planView"></div>
-      </div>
+      <!-- 域 2：居民个人（左侧竖列全员选人 + 右侧概览 / 计划 / 记忆） -->
+      <div id="personalScopeView" class="scope-view personal-layout hidden">
+        <div id="agentStrip" class="agent-strip personal-rail"></div>
 
-      <div id="panelRumors" class="tab-panel hidden">
-        <div id="rumorsView"></div>
-      </div>
+        <div class="personal-main">
+          <div class="tabs personal-tabs">
+            <button id="perTabOverview" class="tab-btn active" type="button">概览</button>
+            <button id="perTabSchedule" class="tab-btn" type="button">计划</button>
+            <button id="perTabMemory" class="tab-btn" type="button">记忆 <span id="memCountBadge" class="badge">0</span></button>
+          </div>
 
-      <div id="panelRelations" class="tab-panel hidden">
-        <div id="relationsView"></div>
-      </div>
+          <div id="panelPersonalOverview" class="tab-panel">
+            <div id="personalOverview"></div>
+          </div>
 
-      <div id="panelRadio" class="tab-panel hidden">
-        <div id="radioFeed" class="radio-feed"></div>
+          <div id="panelPersonalSchedule" class="tab-panel hidden">
+            <div id="personalSchedule"></div>
+          </div>
+
+          <div id="panelPersonalMemory" class="tab-panel hidden">
+            <div id="personalMemory"></div>
+          </div>
+        </div>
       </div>
     </aside>
   </main>
@@ -107,6 +163,72 @@
     </div>
   </div>
 
+  <!-- 广场报刊栏弹窗（点开看各种报纸/提案/心愿/伸张） -->
+  <div id="bulletinModal" class="modal-backdrop hidden">
+    <div class="modal-card bulletin-modal-card" role="dialog" aria-modal="true" aria-labelledby="bulletinModalTitle">
+      <div class="modal-header bulletin-header">
+        <div>
+          <h2 id="bulletinModalTitle">📰 中心银杏广场 · 报刊栏</h2>
+          <div class="bulletin-subtitle">点击任意报纸或告示可放大阅读详情 · 居民与访客均可张贴需求或伸张</div>
+        </div>
+        <div class="bulletin-header-actions">
+          <button id="btnToggleBulletinCompose" type="button" class="primary-btn bulletin-write-btn">✍️ 写需求 / 伸张</button>
+          <button id="btnBulletinPrintNews" type="button" class="chip-btn" title="印制最新一期小镇日报并贴到报刊栏">📰 贴最新日报</button>
+          <button id="btnCloseBulletin" class="icon-btn" type="button" aria-label="关闭广场报刊栏">✕</button>
+        </div>
+      </div>
+
+      <form id="bulletinComposer" class="bulletin-composer hidden" novalidate>
+        <div class="bulletin-compose-top">
+          <div class="bulletin-kind-pills" role="radiogroup" aria-label="张贴类型">
+            <label class="bulletin-kind-opt selected">
+              <input type="radio" name="bulletinKind" value="wish" checked />
+              <span>🌟 写需求 / 心愿</span>
+            </label>
+            <label class="bulletin-kind-opt">
+              <input type="radio" name="bulletinKind" value="appeal" />
+              <span>📢 公开伸张 / 建言</span>
+            </label>
+          </div>
+          <span class="bulletin-compose-hint">张贴后，路过广场的居民会驻足阅读并口耳相传，陆匠也会参考大家的需求画蓝图</span>
+        </div>
+        <div class="bulletin-compose-fields">
+          <input id="bulletinTitleInput" type="text" maxlength="28" placeholder="标题（如：希望镇上建一间雨天也能看书的花房）" autocomplete="off" />
+          <textarea id="bulletinContentInput" rows="2" maxlength="240" placeholder="写下你的具体需求、心愿或公开伸张内容…"></textarea>
+        </div>
+        <div class="bulletin-compose-actions">
+          <span id="bulletinComposeError" class="inject-error hidden"></span>
+          <button id="btnCancelBulletinCompose" type="button" class="secondary-btn">取消</button>
+          <button type="submit" class="primary-btn">📌 贴到广场报刊栏</button>
+        </div>
+      </form>
+
+      <div id="bulletinFilterRow" class="bulletin-filter-row">
+        <button type="button" class="opt-chip active" data-bfilter="all">📋 全部</button>
+        <button type="button" class="opt-chip" data-bfilter="proposal">📐 建造提案</button>
+        <button type="button" class="opt-chip" data-bfilter="newspaper">📰 小镇日报</button>
+        <button type="button" class="opt-chip" data-bfilter="wish">🌟 需求心愿</button>
+        <button type="button" class="opt-chip" data-bfilter="appeal">📢 伸张建言</button>
+      </div>
+
+      <div class="bulletin-corkboard">
+        <div id="bulletinGrid" class="bulletin-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 报纸/告示放大详阅弹窗 -->
+  <div id="bulletinZoomModal" class="modal-backdrop bulletin-zoom-backdrop hidden">
+    <div class="bulletin-zoom-frame" role="dialog" aria-modal="true" aria-label="放大阅读报纸详情">
+      <div class="bulletin-zoom-topbar">
+        <button id="btnBackToBulletin" type="button" class="chip-btn">← 返回报刊栏</button>
+        <span id="bulletinZoomMeta" class="bulletin-zoom-meta"></span>
+        <button id="btnCloseBulletinZoom" class="icon-btn" type="button" aria-label="关闭放大视图">✕</button>
+      </div>
+      <div id="bulletinZoomSheet" class="bulletin-zoom-sheet"></div>
+    </div>
+  </div>
+
   <!-- 访客互动 / 搭话 / 商店弹窗 -->
   <div id="visitorModal" class="modal-backdrop hidden">
     <div class="modal-card visitor-modal-card" role="dialog" aria-modal="true" aria-labelledby="visitorModalTitle">
@@ -119,36 +241,42 @@
           <div id="visitorProfileBox" class="visitor-profile-box"></div>
           <div class="visitor-section-title">🎒 背包</div>
           <div id="visitorBackpack" class="visitor-backpack"></div>
-          <div class="visitor-section-title">🛍️ 特产铺</div>
+          <div id="visitorShopTitle" class="visitor-section-title">🛍️ 本处特产</div>
           <div id="visitorShop" class="visitor-shop"></div>
         </div>
         <div class="visitor-chat-col">
-          <div class="visitor-chat-top">
-            <label class="visitor-target-label">
-              <span>搭话对象：</span>
-              <select id="visitorChatTarget"></select>
-            </label>
-            <span id="visitorAffinityBadge" class="visitor-affinity-badge">❤️ 好感 55</span>
+          <aside class="visitor-contact-col" aria-label="身边居民">
+            <div class="visitor-contact-head">
+              <span>身边居民</span>
+              <span id="visitorContactCount" class="visitor-contact-count">0</span>
+            </div>
+            <div id="visitorContactList" class="visitor-contact-list"></div>
+          </aside>
+          <div class="visitor-conversation-col">
+            <div class="visitor-chat-top">
+              <div id="visitorConversationTitle" class="visitor-conversation-title">💬 选择一位居民</div>
+              <span id="visitorAffinityBadge" class="visitor-affinity-badge">❤️ 好感 55</span>
+            </div>
+            <div id="visitorChatLog" class="visitor-chat-log"></div>
+            <form id="visitorChatForm" class="visitor-chat-form">
+              <div class="visitor-chat-options">
+                <label class="visitor-gift-label">
+                  <span>🎁 附赠礼物：</span>
+                  <select id="visitorGiftSelect">
+                    <option value="">不送礼物</option>
+                  </select>
+                </label>
+                <label class="visitor-rumor-check">
+                  <input type="checkbox" id="visitorSpreadRumor" />
+                  <span>🗣️ 作为传闻告诉对方</span>
+                </label>
+              </div>
+              <div class="visitor-input-row">
+                <input id="visitorChatInput" type="text" maxlength="180" placeholder="输入你想对居民说的话…" autocomplete="off" />
+                <button id="btnSendVisitorChat" type="submit" class="primary-btn">发送</button>
+              </div>
+            </form>
           </div>
-          <div id="visitorChatLog" class="visitor-chat-log"></div>
-          <form id="visitorChatForm" class="visitor-chat-form">
-            <div class="visitor-chat-options">
-              <label class="visitor-gift-label">
-                <span>🎁 附赠礼物：</span>
-                <select id="visitorGiftSelect">
-                  <option value="">不送礼物</option>
-                </select>
-              </label>
-              <label class="visitor-rumor-check">
-                <input type="checkbox" id="visitorSpreadRumor" />
-                <span>🗣️ 作为传闻告诉对方</span>
-              </label>
-            </div>
-            <div class="visitor-input-row">
-              <input id="visitorChatInput" type="text" maxlength="180" placeholder="输入你想对居民说的话…" autocomplete="off" />
-              <button id="btnSendVisitorChat" type="submit" class="primary-btn">发送</button>
-            </div>
-          </form>
         </div>
       </div>
     </div>

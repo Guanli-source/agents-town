@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agents Town · 背景音乐与天气音效试听</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f172a; color: #e2e8f0; font-family: "Microsoft YaHei", sans-serif; }
+    .card { width: min(460px, 92vw); padding: 26px 28px; border-radius: 16px; background: #1e293b; border: 1px solid #334155; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    p { margin: 0 0 16px; font-size: 13px; color: #94a3b8; line-height: 1.6; }
+    .row { display: flex; align-items: center; gap: 10px; margin: 12px 0; font-size: 13px; }
+    .row label { width: 64px; color: #94a3b8; }
+    select, input[type=range] { flex: 1; }
+    select { padding: 6px 8px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; }
+    button { width: 100%; margin-top: 14px; padding: 12px; border: none; border-radius: 10px; background: linear-gradient(135deg,#f59e0b,#ea580c); color: #1f1302; font-size: 15px; font-weight: 800; cursor: pointer; }
+    button.stop { background: #334155; color: #e2e8f0; }
+    .tip { margin-top: 14px; font-size: 12px; color: #64748b; }
+    .status { margin-top: 12px; padding: 8px 10px; border: 1px solid #334155; border-radius: 8px; background: #0f172a; font-size: 12px; color: #94a3b8; line-height: 1.5; }
+    .status.playing { color: #86efac; border-color: #166534; background: rgba(22, 101, 52, .16); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🎵 小镇音乐与天气音效试听</h1>
+    <p>舒缓的田园风纯音乐（木吉他指弹 + 温暖铺底 + 长笛主旋律 + 空间混响），由浏览器实时合成、每次演奏都略有不同，不使用任何外部音频文件。背景音乐保持固定调性与速度；季节和昼夜只改变环境音。</p>
+    <div class="row"><label>季节</label>
+      <select id="season">
+        <option value="spring">🌸 春</option>
+        <option value="summer">☀️ 夏</option>
+        <option value="autumn">🍂 秋</option>
+        <option value="winter">❄️ 冬（夜晚环境音更静）</option>
+      </select>
+    </div>
+    <div class="row"><label>时段</label>
+      <select id="night"><option value="0">白天</option><option value="1">夜晚（虫鸣等环境音）</option></select>
+    </div>
+    <div class="row"><label>天气</label>
+      <select id="weather">
+        <option value="sunny">☀️ 晴朗（鸟鸣 / 夜晚虫鸣）</option>
+        <option value="rainy" selected>🌧️ 小雨（轻柔雨幕 + 稀疏雨滴）</option>
+        <option value="breezy">🍃 微风（风声 + 树叶沙沙）</option>
+        <option value="snowy">❄️ 下雪（静谧 + 零星清响）</option>
+      </select>
+    </div>
+    <div class="row"><label>试听</label>
+      <span style="display:flex;align-items:center;gap:6px;font-size:13px;color:#cbd5e1">
+        <input id="solo" type="checkbox" checked /> 只听天气音效（音乐静音）
+      </span>
+    </div>
+    <div class="row"><label>音量</label><input id="vol" type="range" min="0" max="100" value="70" /></div>
+    <button id="toggle">▶ 开始试听</button>
+    <div id="status" class="status">未播放 · 默认选中了「小雨 + 只听天气音效」，点「开始试听」即可单听雨声。</div>
+    <div class="tip">想同时听背景音乐：取消勾选「只听天气音效」。背景音乐全天候保持同一调性与速度；进入游戏后音乐会默认自动播放（浏览器要求首次点击/按键后才会出声），右上角 🔊 可随时静音。</div>
+  </div>
+  <script type="module">
+    // Version query busts the module cache after audio changes (the page itself
+    // may have been open from an earlier build).
+    import { TownAudioEngine } from '/dist/client/audio.js?v=20261223-bgm1';
+    const engine = new TownAudioEngine();
+    engine.setMuted(true, false); // wait for explicit click (do not touch the game's saved preference)
+    const btn = document.getElementById('toggle');
+    const status = document.getElementById('status');
+    const season = document.getElementById('season');
+    const night = document.getElementById('night');
+    const weather = document.getElementById('weather');
+    const vol = document.getElementById('vol');
+    const solo = document.getElementById('solo');
+    const applyMood = () => { engine.setAmbience(season.value, night.value === '1'); engine.setWeather(weather.value); };
+    const applyVolume = () => engine.setBgmVolume(solo.checked ? 0 : Number(vol.value) / 100);
+    let playing = false;
+    btn.addEventListener('click', () => {
+      playing = !playing;
+      try {
+        if (playing) {
+          applyMood();
+          engine.setMuted(false, false);
+          btn.textContent = '■ 停止';
+          btn.classList.add('stop');
+          status.textContent = `正在试听 · ${weather.options[weather.selectedIndex].text} · ${solo.checked ? '仅天气音效' : '含背景音乐'}`;
+          status.classList.add('playing');
+        } else {
+          engine.setMuted(true, false);
+          btn.textContent = '▶ 开始试听';
+          btn.classList.remove('stop');
+          status.textContent = '已停止 · 点击「开始试听」重新播放';
+          status.classList.remove('playing');
+        }
+      } catch (err) {
+        playing = false;
+        btn.textContent = '▶ 开始试听';
+        btn.classList.remove('stop');
+        status.textContent = `播放失败：${err instanceof Error ? err.message : String(err)}`;
+        status.classList.remove('playing');
+        console.error(err);
+      }
+    });
+    season.addEventListener('change', applyMood);
+    night.addEventListener('change', applyMood);
+    weather.addEventListener('change', applyMood);
+    vol.addEventListener('input', applyVolume);
+    solo.addEventListener('change', applyVolume);
+  </script>
+</body>
+</html>

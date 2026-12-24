@@ -11,8 +11,11 @@ import {
   AgentGender,
   AgentGoal,
   AgentState,
+  BulletinPost,
+  ConstructionProject,
   ConversationRecord,
   ConversationTurn,
+  CustomShopItem,
   DailyNewspaper,
   DailyPlan,
   DialogueTone,
@@ -25,6 +28,8 @@ import {
   Point,
   PromiseRecord,
   RelationshipEdge,
+  RelationshipStage,
+  RoomObject,
   ScheduleItem,
   TownMessage,
   VisitorState,
@@ -32,10 +37,17 @@ import {
 } from './types.js';
 
 export interface WorldExtras {
+  seasonOffset?: number;
   weather?: WeatherState;
   visitor?: Partial<VisitorState>;
   newspapers?: DailyNewspaper[];
   recentGifts?: GiftEventRecord[];
+  projects?: ConstructionProject[];
+  customItems?: CustomShopItem[];
+  bulletinPosts?: BulletinPost[];
+  objects?: RoomObject[];
+  /** Rows ever prepended north by vertical town growth (multiple of 8). */
+  mapNorthShift?: number;
 }
 
 export interface LoadedWorldState {
@@ -57,6 +69,7 @@ interface StoredProfile {
   avatarColor: string;
   emoji: string;
   gender?: AgentGender;
+  isCraftsman?: boolean;
   appearance?: AgentAppearance;
   bio: string;
   traits: string[];
@@ -213,6 +226,8 @@ export class TownStorage {
     this.ensureColumn('conversations', 'retrieved_count', 'INTEGER');
     this.ensureColumn('conversations', 'tone', 'TEXT');
     this.ensureColumn('conversations', 'tone_reasons', 'TEXT');
+    this.ensureColumn('conversations', 'all_participants_json', 'TEXT');
+    this.ensureColumn('relationships', 'stage', 'TEXT');
     this.ensureColumn('world_meta', 'extras_json', 'TEXT');
 
     // New tables are created above with IF NOT EXISTS, so old saves migrate
@@ -275,6 +290,7 @@ export class TownStorage {
         name: String(row.name),
         role: String(row.role),
         gender: normalizeGender(profile.gender, tpl?.gender ?? 'unspecified'),
+        ...(profile.isCraftsman ? { isCraftsman: true } : {}),
         avatarColor: profile.avatarColor,
         emoji: profile.emoji,
         appearance: normalizeAppearance(profile.appearance, tpl?.appearance ?? FALLBACK_APPEARANCE),
@@ -336,7 +352,24 @@ export class TownStorage {
         timeStr: String(t.time_str),
       }));
 
-      return {
+      let allParticipantIds: string[] | undefined;
+      let allParticipantNames: string[] | undefined;
+      if (c.all_participants_json) {
+        try {
+          const parsed = JSON.parse(String(c.all_participants_json)) as {
+            ids?: string[];
+            names?: string[];
+          };
+          if (Array.isArray(parsed.ids) && parsed.ids.length >= 3) {
+            allParticipantIds = parsed.ids.map(String);
+            allParticipantNames = Array.isArray(parsed.names) ? parsed.names.map(String) : undefined;
+          }
+        } catch {
+          // Ignore malformed json
+        }
+      }
+
+      const conv: ConversationRecord = {
         id: convId,
         day: Number(c.day),
         participantIds: [String(c.agent_a_id), String(c.agent_b_id)],
@@ -353,6 +386,12 @@ export class TownStorage {
         toneReasons: c.tone_reasons ? String(c.tone_reasons).split('||').filter(Boolean) : undefined,
         turns,
       };
+      if (allParticipantIds && allParticipantIds.length >= 3) {
+        conv.allParticipantIds = allParticipantIds;
+        conv.allParticipantNames = allParticipantNames;
+        conv.isGroup = true;
+      }
+      return conv;
     });
 
     let llmConfig: Partial<LLMConfig> | null = null;
@@ -368,11 +407,17 @@ export class TownStorage {
         const parsed = JSON.parse(String(metaRow.extras_json)) as WorldExtras;
         if (parsed && typeof parsed === 'object') {
           extras = {
+            seasonOffset: Number.isFinite(Number(parsed.seasonOffset)) ? Number(parsed.seasonOffset) : 0,
             weather: normalizeWeatherState(parsed.weather, Number(metaRow.day) || 1),
             visitor: parsed.visitor,
             newspapers: Array.isArray(parsed.newspapers) ? parsed.newspapers : [],
             recentGifts: Array.isArray(parsed.recentGifts) ? parsed.recentGifts : [],
-          };
+      projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+      customItems: Array.isArray(parsed.customItems) ? parsed.customItems : [],
+      bulletinPosts: Array.isArray(parsed.bulletinPosts) ? parsed.bulletinPosts : [],
+      objects: Array.isArray(parsed.objects) ? parsed.objects : [],
+      mapNorthShift: Number.isFinite(Number(parsed.mapNorthShift)) ? Number(parsed.mapNorthShift) : 0,
+    };
         }
       } catch {
         extras = {};
@@ -399,29 +444,36 @@ export class TownStorage {
 
   public loadRelationships(): RelationshipEdge[] {
     const rows = this.db.prepare('SELECT * FROM relationships').all();
-    return rows.map((r) => ({
-      fromId: String(r.from_id),
-      toId: String(r.to_id),
-      fromName: String(r.from_name),
-      toName: String(r.to_name),
-      affinity: Number(r.affinity),
-      relationLabel: String(r.relation_label),
-      impression: String(r.impression),
-      interactionCount: Number(r.interaction_count),
-      lastDelta: Number(r.last_delta),
-      updatedTimeStr: String(r.updated_time_str),
-    }));
+    return rows.map((r) => {
+      const edge: RelationshipEdge = {
+        fromId: String(r.from_id),
+        toId: String(r.to_id),
+        fromName: String(r.from_name),
+        toName: String(r.to_name),
+        affinity: Number(r.affinity),
+        relationLabel: String(r.relation_label),
+        impression: String(r.impression),
+        interactionCount: Number(r.interaction_count),
+        lastDelta: Number(r.last_delta),
+        updatedTimeStr: String(r.updated_time_str),
+      };
+      if (r.stage === 'close_friend' || r.stage === 'cold_war') {
+        edge.stage = String(r.stage) as RelationshipStage;
+      }
+      return edge;
+    });
   }
 
   public saveRelationships(edges: RelationshipEdge[]): void {
     const stmt = this.db.prepare(
       `INSERT INTO relationships (
          from_id, to_id, from_name, to_name, affinity,
-         relation_label, impression, interaction_count, last_delta, updated_time_str
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         relation_label, stage, impression, interaction_count, last_delta, updated_time_str
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(from_id, to_id) DO UPDATE SET
          affinity = excluded.affinity,
          relation_label = excluded.relation_label,
+         stage = excluded.stage,
          impression = excluded.impression,
          interaction_count = excluded.interaction_count,
          last_delta = excluded.last_delta,
@@ -438,6 +490,7 @@ export class TownStorage {
           e.toName,
           e.affinity,
           e.relationLabel,
+          e.stage ?? 'normal',
           e.impression,
           e.interactionCount,
           e.lastDelta,
@@ -600,6 +653,7 @@ export class TownStorage {
           avatarColor: a.avatarColor,
           emoji: a.emoji,
           gender: normalizeGender(a.gender),
+          ...(a.isCraftsman ? { isCraftsman: true } : {}),
           appearance: normalizeAppearance(a.appearance),
           bio: a.bio,
           traits: a.traits,
@@ -824,8 +878,8 @@ export class TownStorage {
           `INSERT INTO conversations (
              id, day, start_time_str, place_name,
              agent_a_id, agent_b_id, agent_a_name, agent_b_name,
-             source, status, affinity_delta, impression_a_to_b, impression_b_to_a, retrieved_count, tone, tone_reasons, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             source, status, affinity_delta, impression_a_to_b, impression_b_to_a, retrieved_count, tone, tone_reasons, all_participants_json, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              source = excluded.source,
              status = excluded.status,
@@ -834,7 +888,8 @@ export class TownStorage {
              impression_b_to_a = COALESCE(excluded.impression_b_to_a, conversations.impression_b_to_a),
              retrieved_count = COALESCE(excluded.retrieved_count, conversations.retrieved_count),
              tone = COALESCE(excluded.tone, conversations.tone),
-             tone_reasons = COALESCE(excluded.tone_reasons, conversations.tone_reasons)`
+             tone_reasons = COALESCE(excluded.tone_reasons, conversations.tone_reasons),
+             all_participants_json = COALESCE(excluded.all_participants_json, conversations.all_participants_json)`
         )
         .run(
           record.id,
@@ -853,6 +908,12 @@ export class TownStorage {
           record.retrievedCount ?? null,
           record.tone ?? null,
           record.toneReasons ? record.toneReasons.join('||') : null,
+          record.allParticipantIds && record.allParticipantIds.length >= 3
+            ? JSON.stringify({
+                ids: record.allParticipantIds,
+                names: record.allParticipantNames ?? [],
+              })
+            : null,
           nowIso
         );
 

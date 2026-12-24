@@ -116,22 +116,123 @@ export function normalizeMood(raw?: Partial<MoodState> | null): MoodState {
   return { energy, stress, satiety, social, happiness };
 }
 
+const DEFAULT_MILESTONES: string[] = ['筹备构思', '中期打磨', '落地分享'];
+
+export const NEXT_GOAL_POOL: Record<string, Array<{ title: string; detail: string; milestones: string[] }>> = {
+  linxia: [
+    {
+      title: '推出小镇限定季节特调菜单',
+      detail: '结合面包铺和银杏广场的季节气息，研发三款居民专属特调。',
+      milestones: ['采风选材', '邀请试喝', '正式上新'],
+    },
+    {
+      title: '创办咖啡馆周末故事沙龙',
+      detail: '每周留出一个下午，让邻居们一边喝手冲一边交换一周见闻。',
+      milestones: ['征集主题', '布置吧台', '首场开讲'],
+    },
+  ],
+  chenmo: [
+    {
+      title: '为小镇做一款本地离线语音助手原型',
+      detail: '在 8GB 显存里塞进语音与轻量模型，让工坊的小伙伴都来玩。',
+      milestones: ['跑通框架', '压低显存', '工坊演示'],
+    },
+  ],
+  suqing: [
+    {
+      title: '为小镇十处风景画一套明信片',
+      detail: '把咖啡馆、银杏广场和晚风小酒馆画进水彩明信片，送给邻居收藏。',
+      milestones: ['实地写生', '水彩定稿', '印制分享'],
+    },
+  ],
+  zhoubo: [
+    {
+      title: '编纂《小镇街坊口述史》小册子',
+      detail: '请每位居民讲一段最难忘的日常故事，装订后留在图书馆珍藏。',
+      milestones: ['走访记录', '整理排版', '馆内上架'],
+    },
+  ],
+  ajie: [
+    {
+      title: '举办一场晚风小酒馆深夜食堂夜',
+      detail: '研发三道暖胃下酒菜和一款招牌酸种三明治，请全镇来聚餐。',
+      milestones: ['敲定菜单', '邻居试菜', '深夜开席'],
+    },
+  ],
+  xunuo: [
+    {
+      title: '出版《数字小镇四季观察集》',
+      detail: '把过去几周的专栏随笔与居民金句汇编成册，在图书馆做分享会。',
+      milestones: ['精选旧稿', '补采新篇', '新书朗读'],
+    },
+  ],
+};
+
+export function pickNextGoalForAgent(agentId: string, currentTitle: string, completedCount: number): AgentGoal {
+  const pool = NEXT_GOAL_POOL[agentId] ?? [
+    {
+      title: '在银杏广场办一场邻里分享会',
+      detail: '邀请熟络的邻居带点小点心和故事，在广场度过悠闲的午后。',
+      milestones: ['发出邀请', '筹备物料', '热闹开场'],
+    },
+    {
+      title: '记录小镇里最温暖的十个瞬间',
+      detail: '多和不同职业的邻居聊聊天，留下值得回味的共同记忆。',
+      milestones: ['走访街坊', '整理感悟', '分享成果'],
+    },
+  ];
+  const candidate =
+    pool.find((g) => g.title !== currentTitle) ?? pool[completedCount % pool.length];
+  return {
+    id: `goal-${agentId}-${completedCount + 1}`,
+    title: candidate.title,
+    detail: candidate.detail,
+    progress: 0,
+    milestones: [...candidate.milestones],
+    completedCount,
+  };
+}
+
 /** Fallback goal used when neither profile nor template carries one. */
 export function normalizeGoal(
   agentId: string,
   raw?: Partial<AgentGoal> | null,
   fallback?: AgentGoal | null
 ): AgentGoal {
+  const attachProgress = (base: AgentGoal, src?: Partial<AgentGoal> | null): AgentGoal => {
+    const out: AgentGoal = { ...base };
+    if (Number.isFinite(Number(src?.progress))) {
+      out.progress = Math.max(0, Math.min(100, Math.round(Number(src!.progress))));
+    }
+    if (Array.isArray(src?.milestones) && src!.milestones.length > 0) {
+      out.milestones = src!.milestones.map((s) => String(s).trim()).filter(Boolean).slice(0, 3);
+    }
+    if (Number.isFinite(Number(src?.completedCount))) {
+      out.completedCount = Math.max(0, Math.round(Number(src!.completedCount)));
+    }
+    return out;
+  };
+
   const title = typeof raw?.title === 'string' ? raw.title.trim() : '';
   if (title) {
-    return {
-      id: typeof raw?.id === 'string' && raw.id ? raw.id : `goal-${agentId}`,
-      title,
-      detail: typeof raw?.detail === 'string' ? raw.detail.trim() : '',
-    };
+    return attachProgress(
+      {
+        id: typeof raw?.id === 'string' && raw.id ? raw.id : `goal-${agentId}`,
+        title,
+        detail: typeof raw?.detail === 'string' ? raw.detail.trim() : '',
+      },
+      raw
+    );
   }
   if (fallback && fallback.title) {
-    return { id: fallback.id || `goal-${agentId}`, title: fallback.title, detail: fallback.detail || '' };
+    return attachProgress(
+      {
+        id: fallback.id || `goal-${agentId}`,
+        title: fallback.title,
+        detail: fallback.detail || '',
+      },
+      fallback
+    );
   }
   return {
     id: `goal-${agentId}`,
@@ -190,6 +291,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
         id: 'goal-linxia',
         title: '办一场手冲咖啡品鉴会',
         detail: '让三位常客各带一支豆子来盲品，把大家的反馈写进新豆单，让晨光咖啡馆成为小镇的会客厅。',
+        progress: 25,
+        milestones: ['精选日晒豆单', '邀约常客盲品', '正式开办品鉴会'],
+        completedCount: 0,
       },
       schedule: [
         { startHour: 0, endHour: 7, placeId: 'home_oak', activity: '在橡木屋熟睡休息', emoji: '💤' },
@@ -229,6 +333,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
         id: 'goal-chenmo',
         title: '让像素游戏 Demo 在工坊跑起来',
         detail: '把寻路算法和本地小模型接进游戏，邀请苏晴来看角色立绘，也听听周伯和许诺的意见。',
+        progress: 20,
+        milestones: ['调试寻路引擎', '接入立绘与对话', '工坊试玩演示'],
+        completedCount: 0,
       },
       schedule: [
         { startHour: 0, endHour: 8, placeId: 'home_pine', activity: '在松果屋补觉', emoji: '💤' },
@@ -268,6 +375,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
         id: 'goal-suqing',
         title: '完成绘本《小镇的秋天》三页上色',
         detail: '去广场和咖啡馆采风找光影灵感，傍晚把稿子拿给陈默看，赶上绘本截稿日。',
+        progress: 30,
+        milestones: ['广场采风草图', '水彩光影上色', '定稿交付印制'],
+        completedCount: 0,
       },
       schedule: [
         { startHour: 0, endHour: 8, placeId: 'home_oak', activity: '在房间安睡', emoji: '💤' },
@@ -307,6 +417,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
         id: 'goal-zhoubo',
         title: '为图书馆办一场小镇记忆展',
         detail: '整理地方志与老照片，邀请许诺帮忙记录口述史，让年轻人也愿意走进图书馆。',
+        progress: 20,
+        milestones: ['整理地方志档案', '征集街坊口述史', '记忆展正式开幕'],
+        completedCount: 0,
       },
       schedule: [
         { startHour: 0, endHour: 6, placeId: 'home_moss', activity: '早睡早起休息中', emoji: '💤' },
@@ -347,6 +460,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
         id: 'goal-ajie',
         title: '用秋季新菜征服小镇的胃',
         detail: '白天研发一款南瓜肉桂卷，傍晚在酒馆请邻居试吃，听听大家对酸甜咸辣的真实意见。',
+        progress: 25,
+        milestones: ['调试肉桂卷配方', '邀请邻居试吃', '秋季新菜单上线'],
+        completedCount: 0,
       },
       schedule: [
         { startHour: 0, endHour: 6, placeId: 'home_breeze', activity: '在晚风阁楼休息', emoji: '💤' },
@@ -385,6 +501,9 @@ export function createInitialAgents(places: Place[]): AgentState[] {
         id: 'goal-xunuo',
         title: '完成《小镇创造者们》专栏初稿',
         detail: '走访林夏、陈默和阿杰，记下他们认真做事的瞬间，周五前交出一篇有温度的观察。',
+        progress: 25,
+        milestones: ['采风走访素材', '撰写观察初稿', '专栏定稿刊发'],
+        completedCount: 0,
       },
       schedule: [
         { startHour: 0, endHour: 8, placeId: 'home_breeze', activity: '在阁楼休息', emoji: '💤' },

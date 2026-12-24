@@ -3,6 +3,34 @@ import { InventoryItem } from './types.js';
 export const MAX_INVENTORY_SIZE = 5;
 export const DEFAULT_COINS = 120;
 export const VISITOR_DEFAULT_COINS = 200;
+export const VISITOR_INTERACT_RADIUS = 3.2;
+
+/**
+ * Spatial proximity rule for visitor <-> resident interaction:
+ * - Same named place is always talkable, for indoor rooms AND the open-air park.
+ *   The plaza is one shared social space: residents sit at benches/furniture anchors around
+ *   it, so their logical tile may be several tiles from the visitor even though they are
+ *   visibly together in 银杏广场. (Same holds for rooms with multiple seats.)
+ * - Between different places (or one side is on the street), visitors can only talk to
+ *   someone standing face-to-face at a doorway (<= 1.6 tiles), so walls still block chat.
+ * - Outdoors on the street (different/absent places), the reach is 3.2 tiles.
+ */
+export function isAgentNearVisitor(
+  visitor: { active: boolean; x: number; y: number; currentPlaceId: string | null },
+  agent: { x: number; y: number; currentPlaceId: string | null }
+): boolean {
+  if (!visitor.active) return false;
+  const vPlace = visitor.currentPlaceId;
+  const aPlace = agent.currentPlaceId;
+  // Same room / same plaza = same social space, regardless of individual seat anchors.
+  if (vPlace && vPlace === aPlace) return true;
+  const vIndoor = vPlace && vPlace !== 'park' ? vPlace : null;
+  const aIndoor = aPlace && aPlace !== 'park' ? aPlace : null;
+  if (vIndoor || aIndoor) {
+    return Math.hypot(agent.x - visitor.x, agent.y - visitor.y) <= 1.6;
+  }
+  return Math.hypot(agent.x - visitor.x, agent.y - visitor.y) <= VISITOR_INTERACT_RADIUS;
+}
 
 export interface CatalogItem {
   itemId: string;

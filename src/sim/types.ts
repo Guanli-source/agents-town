@@ -5,6 +5,149 @@ export interface Point {
   y: number;
 }
 
+export type FloorStyle = 'wood' | 'stone' | 'tile' | 'tatami' | 'garden';
+
+export type FurnitureModule =
+  | 'bookshelf'
+  | 'counter_bar'
+  | 'round_tables'
+  | 'workbench'
+  | 'easel'
+  | 'plant_garden'
+  | 'tea_mat'
+  | 'sofa_lounge'
+  | 'display_case'
+  | 'stage_mic'
+  | 'bed'
+  | 'lanterns'
+  | 'fountain'
+  | 'vinyl_deck';
+
+export type RoomObjectKind =
+  | 'bed'
+  | 'desk'
+  | 'bookshelf'
+  | 'table'
+  | 'chair'
+  | 'sofa'
+  | 'workbench'
+  | 'easel'
+  | 'plant'
+  | 'lamp'
+  | 'rug'
+  | 'trash_can'
+  | 'box'
+  | 'counter'
+  | 'tea_mat'
+  | 'vinyl_deck'
+  | 'display_case';
+
+export interface TrashedItemEntry {
+  name: string;
+  emoji: string;
+  fromName?: string;
+  byName?: string;
+  timeStr: string;
+}
+
+export interface RoomObject {
+  id: string;
+  kind: RoomObjectKind;
+  name: string;
+  icon: string;
+  placeId: string;
+  /** Interior room grid coordinates (0..INTERIOR_W-1, 0..INTERIOR_H-1). */
+  x: number;
+  y: number;
+  /** Footprint width & height in interior tiles. */
+  w: number;
+  h: number;
+  color?: string;
+  /** False for flat decor like rugs that never collide with residents. */
+  solid: boolean;
+  movable: boolean;
+  ownerId?: string;
+  ownerName?: string;
+  lastMovedById?: string;
+  lastMovedByName?: string;
+  trashedItems?: TrashedItemEntry[];
+}
+
+export interface CustomShopItem {
+  itemId: string;
+  name: string;
+  emoji: string;
+  price: number;
+  placeId: string;
+}
+
+export interface DynamicRoomBlueprint {
+  id: string;
+  name: string;
+  icon: string;
+  category: Place['category'];
+  color: string;
+  floorStyle: FloorStyle;
+  furniture: FurnitureModule[];
+  description: string;
+  proposerName: string;
+  specialtyItem?: {
+    itemId: string;
+    name: string;
+    emoji: string;
+    price: number;
+  };
+}
+
+export type ConstructionVoteVia = 'proposer' | 'craftsman_chat' | 'plaza_board' | 'gossip' | 'player';
+
+export interface ConstructionVote {
+  voterId: string;
+  voterName: string;
+  choice: 'approve' | 'reject';
+  reason: string;
+  timeStr: string;
+  via?: ConstructionVoteVia;
+}
+
+export interface ConstructionProject {
+  id: string;
+  blueprint: DynamicRoomBlueprint;
+  status: 'voting' | 'building' | 'completed' | 'rejected';
+  createdDay: number;
+  createdMinute: number;
+  createdTimeStr: string;
+  votes: ConstructionVote[];
+  /** True once 陆匠 physically walked to the plaza bulletin board and pinned the proposal poster. */
+  postedAtPlaza?: boolean;
+  /** Linked TownMessage id so physical outreach + plaza reading + gossip share one propagation chain. */
+  proposalMessageId?: string;
+  plotBounds?: { x: number; y: number; w: number; h: number };
+  door?: Point;
+  progress: number;
+  completedDay?: number;
+  completedTimeStr?: string;
+}
+
+export type BulletinKind = 'proposal' | 'wish' | 'appeal' | 'newspaper' | 'notice';
+
+export interface BulletinPost {
+  id: string;
+  kind: BulletinKind;
+  title: string;
+  content: string;
+  authorId: string;
+  authorName: string;
+  authorRole?: string;
+  day: number;
+  timeStr: string;
+  projectId?: string;
+  newspaperDay?: number;
+  readByIds: string[];
+  supporters: Array<{ id: string; name: string }>;
+  paperColor?: 'cream' | 'sky' | 'amber' | 'rose';
+}
+
 export interface Place {
   id: string;
   name: string;
@@ -14,6 +157,11 @@ export interface Place {
   door?: Point;
   spots: Point[];
   color: string;
+  isCustom?: boolean;
+  floorStyle?: FloorStyle;
+  furniture?: FurnitureModule[];
+  description?: string;
+  proposerName?: string;
 }
 
 export interface ScheduleItem {
@@ -37,6 +185,8 @@ export interface MemoryEntry {
   embedded?: boolean;
 }
 
+export type RelationshipStage = 'normal' | 'close_friend' | 'cold_war';
+
 export interface RelationshipEdge {
   fromId: string;
   toId: string;
@@ -44,6 +194,7 @@ export interface RelationshipEdge {
   toName: string;
   affinity: number; // 0 ~ 100
   relationLabel: string;
+  stage?: RelationshipStage;
   impression: string;
   interactionCount: number;
   lastDelta: number;
@@ -56,6 +207,22 @@ export interface AgentGoal {
   title: string;
   /** Why this matters to the resident and what a good day looks like. */
   detail: string;
+  /** 0 ~ 100 completion progress. */
+  progress?: number;
+  /** 2-3 stage milestone labels along the journey. */
+  milestones?: string[];
+  /** Number of completed lifetime goals. */
+  completedCount?: number;
+}
+
+export interface WorldEffect {
+  id: string;
+  agentId: string;
+  x: number;
+  y: number;
+  text: string;
+  color: string;
+  createdTick: number;
 }
 
 export type PlanSource = 'routine' | 'goal' | 'promise' | 'message' | 'need';
@@ -219,6 +386,17 @@ export interface CreateResidentPayload {
   appearance: AgentAppearance;
 }
 
+export type SeasonType = 'spring' | 'summer' | 'autumn' | 'winter';
+
+export interface SeasonState {
+  type: SeasonType;
+  label: string;
+  icon: string;
+  dayInSeason: number; // 1..7
+  daysPerSeason: number;
+  year: number;
+}
+
 export type WeatherType = 'sunny' | 'rainy' | 'breezy' | 'snowy';
 
 export interface WeatherState {
@@ -318,6 +496,7 @@ export interface AgentState {
   name: string;
   role: string;
   gender: AgentGender;
+  isCraftsman?: boolean;
   avatarColor: string;
   emoji: string;
   appearance: AgentAppearance;
@@ -370,6 +549,10 @@ export interface ConversationRecord {
   day: number;
   participantIds: [string, string];
   participantNames: [string, string];
+  /** Present on 3-4 person roundtable group gatherings. */
+  allParticipantIds?: string[];
+  allParticipantNames?: string[];
+  isGroup?: boolean;
   placeName: string;
   startTimeStr: string;
   status: 'generating' | 'playing' | 'finished';
@@ -433,10 +616,16 @@ export interface WorldSnapshot {
   messages: TownMessage[];
   /** Agent ids whose today plan is currently being generated by the local LLM. */
   planningAgentIds: string[];
+  season: SeasonState;
   weather: WeatherState;
   visitor: VisitorState;
   newspapers: DailyNewspaper[];
   recentGifts: GiftEventRecord[];
+  effects: WorldEffect[];
+  projects: ConstructionProject[];
+  customItems: CustomShopItem[];
+  bulletinPosts: BulletinPost[];
+  objects: RoomObject[];
   llmStatus: LLMStatus;
   llmConfig: LLMConfig;
   persistence: PersistenceInfo;
@@ -461,6 +650,7 @@ export type ClientCommand =
   | { type: 'create_resident'; resident: CreateResidentPayload }
   | { type: 'update_agent_appearance'; agentId: string; appearance: AgentAppearance; avatarColor?: string }
   | { type: 'set_weather'; weather: WeatherType }
+  | { type: 'set_season'; season: SeasonType }
   | { type: 'spawn_visitor'; name: string; appearance: AgentAppearance }
   | { type: 'update_visitor_profile'; name?: string; appearance?: AgentAppearance }
   | { type: 'despawn_visitor' }
@@ -469,6 +659,16 @@ export type ClientCommand =
   | { type: 'visitor_chat'; agentId: string; text: string; giftItemId?: string; spreadAsRumor?: boolean }
   | { type: 'visitor_buy_item'; itemId: string }
   | { type: 'generate_newspaper' }
+  | { type: 'recruit_craftsman' }
+  | { type: 'trigger_blueprint_proposal'; hint?: string }
+  | { type: 'vote_construction'; projectId: string; choice: 'approve' | 'reject'; reason?: string }
+  | { type: 'post_bulletin'; kind: 'wish' | 'appeal'; title: string; content: string }
+  | { type: 'support_bulletin'; postId: string }
+  | { type: 'move_room_object'; objectId: string; targetPlaceId: string; x: number; y: number }
+  | { type: 'add_room_object'; placeId: string; kind: RoomObjectKind; x: number; y: number; name?: string; color?: string }
+  | { type: 'trash_room_object'; objectId: string; trashCanId?: string }
+  | { type: 'trash_inventory_item'; ownerType: 'visitor' | 'agent'; agentId?: string; itemId: string; trashCanId?: string }
+  | { type: 'empty_trash_can'; trashCanId: string }
   | { type: 'update_llm_config'; config: Partial<LLMConfig> }
   | { type: 'probe_llm' }
   | { type: 'reset_world' };

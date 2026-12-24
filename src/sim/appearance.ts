@@ -165,6 +165,15 @@ export const DEFAULT_RESIDENT_APPEARANCES: Record<string, AgentAppearance> = {
     outfitColor: '#059669',
     accessory: 'scarf',
   },
+  lujiang: {
+    skinTone: '#d79e72',
+    hairStyle: 'short',
+    hairColor: '#4a2e1f',
+    eyeStyle: 'sharp',
+    outfitStyle: 'apron',
+    outfitColor: '#b45309',
+    accessory: 'beanie',
+  },
 };
 
 function isHexColor(v: unknown): v is string {

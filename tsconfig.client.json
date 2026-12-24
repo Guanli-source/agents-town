@@ -10,5 +10,5 @@
     "rootDir": "src",
     "outDir": "public/dist"
   },
-  "include": ["src/client/**/*.ts", "src/sim/types.ts", "src/sim/appearance.ts", "src/sim/economy.ts"]
+  "include": ["src/client/**/*.ts", "src/sim/types.ts", "src/sim/appearance.ts", "src/sim/economy.ts", "src/sim/builder.ts"]
 }
